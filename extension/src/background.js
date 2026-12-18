@@ -42,6 +42,36 @@ export async function remindDailyNote(now = new Date()) {
   await chrome.storage.local.set({profiles});
 }
 
+// Shares the daily note reminder schedule; runs through the shared storage queue.
+export async function remindDueTasks(now = new Date()) {
+  const {config, profiles = {}, language} = await chrome.storage.local.get(['config', 'profiles', 'language']);
+  if (!config?.profile || config.reminderEnabled === false) return;
+  const day = today(now);
+  const due = Date.parse(`${day}T${config.reminderTime || '10:00'}:00`);
+  if (now.getTime() < due || profiles[config.profile]?.lastDueTaskReminder === day) return;
+  if (await chrome.notifications.getPermissionLevel() !== 'granted') return;
+  const tasks = await refreshPersonalTasks(true);
+  if (tasks.error || tasks.profile !== config.profile) return;
+  const dueTasks = tasks.items.filter((task) => task.dueDate === day);
+  if (dueTasks.length) {
+    const isEn = (language || config.language) === 'en';
+    const lines = dueTasks.slice(0, 3).map((task) => `• ${task.title}`);
+    if (dueTasks.length > 3) {
+      lines.push(isEn ? `… and ${dueTasks.length - 3} more` : `… và ${dueTasks.length - 3} task khác`);
+    }
+    await chrome.notifications.create(`due-tasks:${encodeURIComponent(config.profile)}:${day}`, {
+      type: 'basic', iconUrl: chrome.runtime.getURL('assets/icon.png'),
+      title: isEn ? `Tasks due today (${dueTasks.length}) · ${day}` : `Task đến hạn hôm nay (${dueTasks.length}) · ${day}`,
+      message: lines.join('\n'),
+    });
+  }
+  const stored = await chrome.storage.local.get('profiles');
+  if (stored.profiles?.[config.profile]) {
+    stored.profiles[config.profile].lastDueTaskReminder = day;
+    await chrome.storage.local.set({profiles: stored.profiles});
+  }
+}
+
 // Uses the final checkout time; all callers run through the shared storage queue.
 export async function remindMissingHours(now = new Date(), snapshot = null) {
   const started = Date.now();
@@ -753,6 +783,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === NOTE_ALARM || alarm.name === ALARM) {
     void serial(async () => {
       await remindDailyNote();
+      if (alarm.name === NOTE_ALARM) await remindDueTasks();
       if (alarm.name === ALARM) {
         const snapshot = await synchronize(today(), true);
         await remindMissingHours(new Date(), snapshot);
@@ -765,6 +796,15 @@ chrome.notifications.onClicked.addListener((id) => {
     if (/^odoo-attendance:[0-3](?::[0-3])?$/.test(id)) {
       const {odooConfig} = await chrome.storage.local.get('odooConfig');
       if (odooConfig?.enabled) await chrome.tabs.create({url: `${odooConfig.url}/web`});
+      await chrome.notifications.clear(id);
+      return;
+    }
+    const dueMatch = /^due-tasks:(.+):(\d{4}-\d{2}-\d{2})$/.exec(id);
+    if (dueMatch) {
+      const {config, defaultView} = await chrome.storage.local.get(['config', 'defaultView']);
+      if (encodeURIComponent(config?.profile) !== dueMatch[1]) return;
+      const target = defaultView === 'immersive' ? 'src/immersive.html#card-tasks-board' : 'src/popup.html?tab=tasks#panel-tasks';
+      await chrome.tabs.create({url: chrome.runtime.getURL(target)});
       await chrome.notifications.clear(id);
       return;
     }

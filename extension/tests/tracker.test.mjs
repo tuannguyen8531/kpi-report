@@ -204,7 +204,7 @@ globalThis.fetch = async (url, options) => {
   if (!response) throw new Error('Unexpected fetch');
   return {ok: true, async json() {return response;}};
 };
-const {handleMessage, remindDailyNote, remindMissingHours, refreshOdoo, updateActionBadge, renderStatusIcon, ODOO_STATUS_COLORS} = await import('../src/background.js');
+const {handleMessage, remindDailyNote, remindDueTasks, remindMissingHours, refreshOdoo, updateActionBadge, renderStatusIcon, ODOO_STATUS_COLORS} = await import('../src/background.js');
 const page = (nodes, hasNextPage = false, endCursor = null) => ({data: {timelogs: {nodes, pageInfo: {hasNextPage, endCursor}}}});
 const day = '2026-10-01';
 async function connect() {
@@ -1429,6 +1429,41 @@ test('startup restores missing reminder alarms and alarm events deliver only onc
   const settings = await handleMessage({type: 'settings'});
   assert.equal(settings.config.reminderTime, '08:45');
   assert.equal(settings.config.reminderEnabled, true);
+});
+
+test('due task reminders share the daily note schedule, ignore overdue tasks, notify once and open Tasks', async () => {
+  await connect();
+  const taskNode = (iid, title, dueDate) => ({
+    id: `gid://gitlab/WorkItem/${iid}`, iid: String(iid), title, type: 'TASK', state: 'opened', dueDate,
+    timeEstimate: 3600, totalTimeSpent: 0, webUrl: `https://gitlab.example.com/group/a/-/work_items/${iid}`,
+    reference: `group/a#${iid}`,
+  });
+  await remindDueTasks(new Date('2026-10-01T02:59:00Z'));
+  assert.equal(notifications.length, 0);
+  replyPages.push({data: {issues: {nodes: [
+    taskNode(1, 'Overdue task', '2026-09-30'),
+    taskNode(2, 'Due today A', '2026-10-01'),
+    taskNode(3, 'Due today B', '2026-10-01'),
+    taskNode(4, 'Due today C', '2026-10-01'),
+    taskNode(5, 'Due today D', '2026-10-01'),
+    taskNode(6, 'Future task', '2026-10-02'),
+  ], pageInfo: {hasNextPage: false, endCursor: null}}}});
+  await remindDueTasks(new Date('2026-10-01T03:00:00Z'));
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0].title, /\(4\)/);
+  assert.match(notifications[0].message, /Due today A/);
+  assert.doesNotMatch(notifications[0].message, /Overdue task|Future task/);
+  assert.match(notifications[0].message, /1/);
+  // Calling again on the same day does not re-notify or re-fetch.
+  await remindDueTasks(new Date('2026-10-01T06:00:00Z'));
+  assert.equal(notifications.length, 1);
+  events.notificationClick(notifications[0].id);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(openedTabs[0].url, 'chrome-extension://test-extension/src/popup.html?tab=tasks#panel-tasks');
+  // Respects reminderEnabled = false.
+  local.config.reminderEnabled = false;
+  await remindDueTasks(new Date('2026-10-02T03:00:00Z'));
+  assert.equal(notifications.length, 1);
 });
 
 test('automatic project discovery accepts empty filters and keeps same-name projects distinct', () => {

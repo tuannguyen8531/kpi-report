@@ -2836,6 +2836,10 @@ void act(async () => {
   }
   setLeaveModalView('list');
   if (requestedNote && snapshot?.configured) openBreakdownModal('day', initialToday);
+  else if (new URLSearchParams(location.search).get('tab') === 'tasks' && snapshot?.configured) {
+    switchTab('tasks');
+    $('panel-tasks')?.scrollIntoView({behavior: 'smooth', block: 'start'});
+  }
 });
 
 function renderOdoo() {

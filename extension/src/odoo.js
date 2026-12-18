@@ -4,6 +4,33 @@ const C0 = '0ab8a6d6d63f144d3b8fba1a4cb9cea3';
 const C1 = '35df22242fdfcdbef6a479b5793bad624a4de1219ff2aa19d3f9dafcd178836b';
 export const ENTRY_SIZE = 10;
 export const ODOO_TIMES = ['08:30', '12:00', '13:30', '18:00'];
+export const AUTO_JITTER_MINUTES = 5;
+
+export function attendanceOffsetMs(config, day, slot) {
+  if (!config?.autoAttendance) return 0;
+  const seed = config.autoJitterSeed ?? 0;
+  let h = 2166136261;
+  const input = `${seed}|${day}|${slot}`;
+  for (let i = 0; i < input.length; i++) h = Math.imul(h ^ input.charCodeAt(i), 16777619);
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  const span = AUTO_JITTER_MINUTES * 60;
+  return (((h >>> 0) % (span * 2 + 1)) - span) * 1000;
+}
+
+export function attendanceDeadlines(config, day) {
+  const dayStart = Date.parse(`${day}T00:00:00`);
+  const dayEnd = Date.parse(`${day}T23:59:59`);
+  const base = config.times.map((time) => Date.parse(`${day}T${time}:00`));
+  return base.map((ts, slot) => {
+    const min = slot === 0 ? dayStart : Math.ceil((base[slot - 1] + ts) / 2);
+    const max = slot === base.length - 1 ? dayEnd : Math.floor((ts + base[slot + 1]) / 2) - 1000;
+    return Math.min(max, Math.max(min, ts + attendanceOffsetMs(config, day, slot)));
+  });
+}
 
 export function validateOdooConfig(input) {
   const address = String(input.url || '').trim();
@@ -57,9 +84,8 @@ export function nextAttendanceReminder(config, now = new Date(), completedSlots 
   for (let offset = 0; offset < 8; offset++) {
     const day = addDays(today(now), offset), weekday = parseDay(day).getUTCDay();
     if (weekday === 0 || weekday === 6) continue;
-    const checks = config.times.flatMap((time, slot) => {
+    const checks = attendanceDeadlines(config, day).flatMap((start, slot) => {
       if (offset === 0 && completedSlots.includes(slot)) return [];
-      const start = Date.parse(`${day}T${time}:00`);
       return [0, 10, 20, 30].map((minutes) => start + minutes * 60000);
     }).sort((a, b) => a - b);
     for (const when of checks) {
@@ -122,7 +148,7 @@ export function attendanceWindow(config, now = new Date()) {
   if (!config.enabled || (!config.reminders && !config.autoAttendance)) return null;
   const day = today(now), weekday = parseDay(day).getUTCDay();
   if (weekday === 0 || weekday === 6) return null;
-  const deadlines = config.times.map((time) => Date.parse(`${day}T${time}:00`));
+  const deadlines = attendanceDeadlines(config, day);
   let slot = -1;
   deadlines.forEach((deadline, index) => {if (now.getTime() >= deadline) slot = index;});
   return slot < 0 || now.getTime() >= deadlines[slot] + 31 * 60000 ? null : slot;
@@ -134,7 +160,8 @@ export function attendanceReminder(config, data, now = new Date()) {
   if (slot === null) return null;
   if (slot % 2 === 1) return data.state === 'checked_in' ? slot : null;
   const day = today(now);
-  const windowStart = Date.parse(`${day}T${slot === 0 ? '00:00' : config.times[slot - 1]}:00`);
+  const deadlines = attendanceDeadlines(config, day);
+  const windowStart = slot === 0 ? Date.parse(`${day}T00:00:00`) : deadlines[slot - 1];
   return data.lastCheckIn && Date.parse(data.lastCheckIn) >= windowStart ? null : slot;
 }
 

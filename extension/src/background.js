@@ -1,7 +1,7 @@
 import {PERSONAL_TASKS_QUERY, TASK_PROJECTS_QUERY, normalizePersonalTasks} from './tasks.js';
 import {SYNC_MINUTES, TIMELOG_QUERY, today, addDays, parseDay, periods, validateConfig, projectName, normalizeLogs, validateLeave, validateManualEntry, makeSnapshot, exportCsv} from './core.js';
 import {processProjectData, processOffData, enrichTasks, buildProjectData, formatExcelFilename} from './excel.js';
-import {verifyAttendanceCode, validateOdooConfig, readAttendance, changeAttendance, attendanceReminder, attendanceWindow, nextAttendanceReminder, formatHoursMinutes} from './odoo.js';
+import {verifyAttendanceCode, validateOdooConfig, readAttendance, changeAttendance, attendanceDeadlines, attendanceReminder, attendanceWindow, nextAttendanceReminder, formatHoursMinutes} from './odoo.js';
 
 const ALARM = 'gitlab-sync';
 const NOTE_ALARM = 'daily-note';
@@ -196,6 +196,10 @@ export async function refreshOdoo(now = new Date(), scheduledCheck = false) {
   }
   const {odooAutomationUnlocked} = await chrome.storage.local.get('odooAutomationUnlocked');
   odooConfig.autoAttendance = odooConfig.autoAttendance === true && odooAutomationUnlocked === true;
+  if (odooConfig.autoAttendance && odooConfig.autoJitterSeed === undefined) {
+    odooConfig.autoJitterSeed = crypto.getRandomValues(new Uint32Array(1))[0];
+    await chrome.storage.local.set({odooConfig});
+  }
   if (scheduledCheck && attendanceWindow(odooConfig, now) === null) {
     const next = nextAttendanceReminder(odooConfig, now);
     if (next !== null) await chrome.alarms.create(ODOO_REMINDER_ALARM, {when: next});
@@ -259,7 +263,7 @@ export async function refreshOdoo(now = new Date(), scheduledCheck = false) {
     await chrome.storage.local.set({odooNotified: notified});
   }
   if (scheduledCheck && odooConfig.reminders && slot !== null && !notified.completed.includes(keyFor(slot)) && await chrome.notifications.getPermissionLevel() === 'granted') {
-    const start = Date.parse(`${day}T${odooConfig.times[slot]}:00`);
+    const start = attendanceDeadlines(odooConfig, day)[slot];
     const tick = Math.floor((now.getTime() - start) / (10 * 60000));
     const key = `${keyFor(slot)}|${tick}`;
     if (!notified.keys.includes(key)) {
@@ -425,9 +429,10 @@ export async function handleMessage(message) {
       const config = validateOdooConfig(message.config);
       if (!await chrome.permissions.contains({origins: [`${config.url}/*`]})) throw new Error('Allow access to your Odoo server first.');
       if (config.autoAttendance) {
-        const {odooAutomationUnlocked} = await chrome.storage.local.get('odooAutomationUnlocked');
+        const {odooAutomationUnlocked, odooConfig: existing} = await chrome.storage.local.get(['odooAutomationUnlocked', 'odooConfig']);
         if (odooAutomationUnlocked !== true) throw new Error('Unlock automatic attendance first.');
         config.autoEmployeeId = (await readAttendance(config)).employeeId;
+        config.autoJitterSeed = Number.isInteger(existing?.autoJitterSeed) ? existing.autoJitterSeed : crypto.getRandomValues(new Uint32Array(1))[0];
       }
       await chrome.storage.local.set({odooConfig: config});
       await chrome.alarms.create(ODOO_ALARM, {periodInMinutes: SYNC_MINUTES});
@@ -440,6 +445,7 @@ export async function handleMessage(message) {
       if (odooConfig) {
         odooConfig.autoAttendance = false;
         delete odooConfig.autoEmployeeId;
+        delete odooConfig.autoJitterSeed;
         await chrome.storage.local.set({odooConfig});
       }
       if (!odooConfig?.reminders) await chrome.alarms.clear(ODOO_REMINDER_ALARM);

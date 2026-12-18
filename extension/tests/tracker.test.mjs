@@ -5,7 +5,7 @@ import {test, beforeEach} from 'node:test';
 import '../src/vendor/exceljs.min.js';
 import {SYNC_MINUTES, today, periods, parseDay, normalizeLogs, makeSnapshot, validateConfig, validateLeave, exportCsv, projectName, timeAllocation, workProjectKey} from '../src/core.js';
 import {dailyReport} from '../src/tasks.js';
-import {verifyAttendanceCode, ODOO_TIMES, validateOdooConfig, parseAttendance, readAttendance, attendanceReminder, attendanceWindow, nextAttendanceReminder, formatHoursMinutes} from '../src/odoo.js';
+import {verifyAttendanceCode, ODOO_TIMES, AUTO_JITTER_MINUTES, validateOdooConfig, parseAttendance, readAttendance, attendanceDeadlines, attendanceOffsetMs, attendanceReminder, attendanceWindow, nextAttendanceReminder, formatHoursMinutes} from '../src/odoo.js';
 
 // Existing fixtures use Vietnam time; timezone-specific cases override it explicitly.
 process.env.TZ = 'Asia/Ho_Chi_Minh';
@@ -753,16 +753,18 @@ test('automatic Odoo attendance is opt-in, binds the employee and performs each 
     local.odooAutomationUnlocked = true;
     await handleMessage({type: 'odoo.connect', config: {url: ODOO_URL, autoAttendance: true, reminders: false}});
     assert.equal(local.odooConfig.autoEmployeeId, 7);
+    assert.ok(Number.isInteger(local.odooConfig.autoJitterSeed));
     assert.equal(writes, 0);
-    await refreshOdoo(at('08:29'), true);
-    await refreshOdoo(at('08:30'));
+    const deadlines = attendanceDeadlines(local.odooConfig, '2026-10-08');
+    await refreshOdoo(new Date(deadlines[0] - 1000), true);
+    await refreshOdoo(new Date(deadlines[0]));
     assert.equal(writes, 0);
-    for (const [time, expected, state] of [
-      ['08:30', 1, 'checked_in'], ['08:40', 1, 'checked_in'],
-      ['12:00', 2, 'checked_out'], ['12:20', 2, 'checked_out'],
-      ['13:30', 3, 'checked_in'], ['18:00', 4, 'checked_out'],
+    for (const [instant, expected, state] of [
+      [deadlines[0], 1, 'checked_in'], [deadlines[0] + 10 * 60000, 1, 'checked_in'],
+      [deadlines[1], 2, 'checked_out'], [deadlines[1] + 20 * 60000, 2, 'checked_out'],
+      [deadlines[2], 3, 'checked_in'], [deadlines[3], 4, 'checked_out'],
     ]) {
-      clock = at(time);
+      clock = new Date(instant);
       const updated = await refreshOdoo(clock, true);
       assert.equal(writes, expected);
       assert.equal(updated.data.state, state);
@@ -786,14 +788,16 @@ test('only reminder alarms check and automate attendance inside the thirty-minut
   globalThis.fetch = async (url) => {
     if (url.endsWith('/systray_check_in_out')) {
       writes++;
-      result = {id: 7, attendance_state: 'checked_in', last_check_in: '2026-10-08 01:30:00'};
+      result = {id: 7, attendance_state: 'checked_in', last_check_in: new originalDate(clock).toISOString().slice(0, 19).replace('T', ' ')};
     } else reads++;
     return {ok: true, json: async () => ({result})};
   };
   const drain = () => new Promise(resolve => setImmediate(resolve));
   try {
     local.odooAutomationUnlocked = true;
-    local.odooConfig = {...validateOdooConfig({url: ODOO_URL, reminders: true, autoAttendance: true}), autoEmployeeId: 7};
+    local.odooConfig = {...validateOdooConfig({url: ODOO_URL, reminders: true, autoAttendance: true}), autoEmployeeId: 7, autoJitterSeed: 42};
+    const deadlines = attendanceDeadlines(local.odooConfig, '2026-10-08');
+    clock = deadlines[0];
     events.startup();
     await drain();
     events.alarm({name: 'odoo-attendance'});
@@ -807,10 +811,10 @@ test('only reminder alarms check and automate attendance inside the thirty-minut
     assert.equal(reads, 4);
     assert.equal(writes, 1);
     assert.equal(notifications.length, 0);
-    assert.equal(odooReminderAlarm.when, originalDate.parse('2026-10-08T12:00:00+07:00'));
+    assert.equal(odooReminderAlarm.when, deadlines[1]);
     // Delayed reminder alarms must not read attendance after the cutoff.
-    for (const time of ['09:01', '12:31', '14:01', '18:31']) {
-      clock = originalDate.parse(`2026-10-08T${time}:00+07:00`);
+    for (const start of deadlines) {
+      clock = start + 31 * 60000;
       events.alarm({name: 'odoo-reminder'});
       await drain();
     }
@@ -836,14 +840,15 @@ test('automatic attendance skips unknown states, changed employees and an open p
   };
   try {
     local.odooAutomationUnlocked = true;
-    local.odooConfig = {...validateOdooConfig({url: ODOO_URL, autoAttendance: true}), autoEmployeeId: 7};
-    assert.equal((await refreshOdoo(at('08:30'), true)).data.autoError, 'account_changed');
+    local.odooConfig = {...validateOdooConfig({url: ODOO_URL, autoAttendance: true}), autoEmployeeId: 7, autoJitterSeed: 42};
+    const deadlines = attendanceDeadlines(local.odooConfig, '2026-10-08');
+    assert.equal((await refreshOdoo(new Date(deadlines[0]), true)).data.autoError, 'account_changed');
     assert.equal(writes, 0);
     result = {id: 7, attendance_state: 'checked_in', last_check_in: '2026-10-08 01:00:00'};
-    assert.equal((await refreshOdoo(at('13:30'), true)).data.autoError, 'previous_shift_open');
+    assert.equal((await refreshOdoo(new Date(deadlines[2]), true)).data.autoError, 'previous_shift_open');
     assert.equal(writes, 0);
     fail = true;
-    assert.equal((await refreshOdoo(at('18:00'), true)).data.state, 'unknown');
+    assert.equal((await refreshOdoo(new Date(deadlines[3]), true)).data.state, 'unknown');
     assert.equal(writes, 0);
     await assert.rejects(handleMessage({type: 'odoo.connect', config: {url: ODOO_URL, autoAttendance: true}}));
     assert.equal(local.odooConfig.autoEmployeeId, 7);
@@ -854,28 +859,30 @@ test('an ambiguous automatic attendance response never repeats the toggle, even 
   const originalFetch = globalThis.fetch;
   const at = (time) => new Date(`2026-10-08T${time}:00+07:00`);
   let result = {id: 7, attendance_state: 'checked_out', last_check_in: false};
-  let writes = 0, apply = false;
+  let writes = 0, apply = false, appliedAt = '2026-10-08 06:30:00';
   globalThis.fetch = async (url) => {
     if (url.endsWith('/systray_check_in_out')) {
       writes++;
-      if (apply) result = {...result, attendance_state: 'checked_in', last_check_in: '2026-10-08 06:30:00'};
+      if (apply) result = {...result, attendance_state: 'checked_in', last_check_in: appliedAt};
       throw new Error('Response lost');
     }
     return {ok: true, json: async () => ({result})};
   };
   try {
     local.odooAutomationUnlocked = true;
-    local.odooConfig = {...validateOdooConfig({url: ODOO_URL, autoAttendance: true}), autoEmployeeId: 7};
-    assert.equal((await refreshOdoo(at('08:30'), true)).data.autoError, 'auto_unconfirmed');
+    local.odooConfig = {...validateOdooConfig({url: ODOO_URL, autoAttendance: true}), autoEmployeeId: 7, autoJitterSeed: 42};
+    const deadlines = attendanceDeadlines(local.odooConfig, '2026-10-08');
+    assert.equal((await refreshOdoo(new Date(deadlines[0]), true)).data.autoError, 'auto_unconfirmed');
     const persisted = structuredClone(local);
     local = persisted;
-    assert.equal((await refreshOdoo(at('08:40'), true)).data.autoError, 'auto_unconfirmed');
+    assert.equal((await refreshOdoo(new Date(deadlines[0] + 10 * 60000), true)).data.autoError, 'auto_unconfirmed');
     assert.equal(writes, 1);
     apply = true;
-    const afternoon = await refreshOdoo(at('13:30'), true);
+    appliedAt = new Date(deadlines[2]).toISOString().slice(0, 19).replace('T', ' ');
+    const afternoon = await refreshOdoo(new Date(deadlines[2]), true);
     assert.equal(afternoon.data.state, 'checked_in');
     assert.equal(afternoon.data.autoError, undefined);
-    await refreshOdoo(at('13:40'), true);
+    await refreshOdoo(new Date(deadlines[2] + 10 * 60000), true);
     assert.equal(writes, 2);
     assert.equal(local.odooAutoAttempts.keys.length, 2);
   } finally {globalThis.fetch = originalFetch;}
@@ -892,15 +899,16 @@ test('automatic attendance does not write when status reads or attempt storage o
   };
   try {
     local.odooAutomationUnlocked = true;
-    local.odooConfig = {...validateOdooConfig({url: ODOO_URL, autoAttendance: true}), autoEmployeeId: 7};
-    await refreshOdoo(new Date('2026-10-08T09:00:50+07:00'), true);
+    local.odooConfig = {...validateOdooConfig({url: ODOO_URL, autoAttendance: true}), autoEmployeeId: 7, autoJitterSeed: 42};
+    const start = attendanceDeadlines(local.odooConfig, '2026-10-08')[0];
+    await refreshOdoo(new Date(start + 30 * 60000 + 50000), true);
     assert.equal(writes, 0);
     elapsed = 0;
     chrome.storage.local.set = async (data) => {
       if (data.odooAutoAttempts) elapsed += 20000;
       await originalSet(data);
     };
-    await refreshOdoo(new Date('2026-10-08T09:00:30+07:00'), true);
+    await refreshOdoo(new Date(start + 30 * 60000 + 30000), true);
     assert.equal(writes, 0);
     assert.equal(local.odooAutoAttempts.keys.length, 1);
   } finally {
@@ -908,6 +916,24 @@ test('automatic attendance does not write when status reads or attempt storage o
     Date.now = originalNow;
     chrome.storage.local.set = originalSet;
   }
+});
+
+test('automatic attendance jitters deadlines within ±5 minutes and still catches up at 08:45', () => {
+  const auto = {...validateOdooConfig({url: ODOO_URL, autoAttendance: true}), autoJitterSeed: 12345};
+  const manual = validateOdooConfig({url: ODOO_URL, reminders: true, autoAttendance: false});
+  const offsets = new Set();
+  for (const day of ['2026-10-05', '2026-10-06', '2026-10-07', '2026-10-08', '2026-10-09']) {
+    for (let slot = 0; slot < 4; slot++) {
+      assert.equal(attendanceOffsetMs(manual, day, slot), 0);
+      const offset = attendanceOffsetMs(auto, day, slot);
+      assert.ok(offset >= -AUTO_JITTER_MINUTES * 60000 && offset <= AUTO_JITTER_MINUTES * 60000);
+      assert.equal(offset, attendanceOffsetMs(auto, day, slot));
+      offsets.add(offset);
+    }
+    // 08:45 is always inside the 31-minute window regardless of ±5m jitter around 08:30.
+    assert.equal(attendanceWindow(auto, new Date(`${day}T08:45:00+07:00`)), 0);
+  }
+  assert.ok(offsets.size > 1);
 });
 
 test('Odoo hours display as hours and minutes, including rounding across hour boundaries', () => {
@@ -1235,9 +1261,9 @@ test('missing hours reuses the periodic sync, accepts enough hours, and catches 
 test('automatic evening checkout also syncs missing hours when its separate alarm is missing', async () => {
   await connect();
   local.odooAutomationUnlocked = true;
-  local.odooConfig = {...validateOdooConfig({url: ODOO_URL, autoAttendance: true, reminders: false}), autoEmployeeId: 7};
+  local.odooConfig = {...validateOdooConfig({url: ODOO_URL, autoAttendance: true, reminders: false}), autoEmployeeId: 7, autoJitterSeed: 42};
   const RealDate = Date, originalFetch = globalThis.fetch;
-  const instant = new RealDate(`${day}T18:00:00+07:00`).getTime();
+  const instant = attendanceDeadlines(local.odooConfig, day)[3];
   let writes = 0, checkedOut = false;
   globalThis.Date = class extends RealDate {
     constructor(...args) {super(...(args.length ? args : [instant]));}

@@ -173,6 +173,25 @@ test('daily editor restores per-account/day drafts, preserves edits on sync, cop
   assert.equal($('daily-report-tasks-warning').textContent, 'daily.tasks_pending');
   await ui.render({...data, date: '2026-11-07'});
   assert.ok($('daily-report-text').value.includes('07/11/2026'));
+
+  // Without a draft, the report waits for synced data instead of keeping stale work.
+  const waiting = {...data, date: '2026-11-08', logs: []};
+  await ui.render({...waiting, syncing: true});
+  assert.equal($('daily-report-text').value, '');
+  assert.equal($('daily-report-generate').disabled, true);
+  await $('daily-report-include-missing').change({target: {checked: false}});
+  assert.equal(saved['daily-report:a:2026-11-08'], undefined);
+  await ui.render({...waiting, logs: [log({date: '2026-11-08', title: 'Fresh work'})]});
+  assert.ok($('daily-report-text').value.includes('Fresh work'));
+  assert.equal($('daily-report-generate').disabled, false);
+  // Overlapping renders must finish with the synced report.
+  await Promise.all([ui.render({...waiting, date: '2026-11-09', syncing: true}),
+    ui.render({...waiting, date: '2026-11-09', logs: [log({date: '2026-11-09', title: 'Latest work'})]})]);
+  assert.ok($('daily-report-text').value.includes('Latest work'));
+  // A saved draft does not need to wait.
+  await ui.render({...data, syncing: true});
+  assert.equal($('daily-report-text').value, edited);
+  assert.equal($('daily-report-text').disabled, false);
   await ui.render(data);
   assert.equal($('daily-report-text').value, edited);
   await $('daily-report-generate').click();

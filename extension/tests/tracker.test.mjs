@@ -934,6 +934,80 @@ test('disconnecting, saving, locking or restoring Odoo settings removes its warn
   } finally {globalThis.fetch = originalFetch; Object.assign(chrome.notifications, {clear, getAll});}
 });
 
+test('stored data is served immediately while a slow GitLab sync holds the queue', async () => {
+  await connect();
+  const originalFetch = globalThis.fetch;
+  const ask = (message) => new Promise(resolve => events.message(message, {id: 'test-extension'}, resolve));
+  let release;
+  const cache = Object.values(Object.values(local.profiles)[0].caches)[0];
+  assert.equal((await ask({type: 'snapshot.cached', day})).data.syncing, false);
+  cache.attemptedAt = '2026-01-01T00:00:00Z';
+  globalThis.fetch = () => new Promise(resolve => {release = () => resolve({ok: true, json: async () => page([log('two', '2026-10-01T01:00:00Z', 7200)])});});
+  try {
+    let synced = false;
+    const slow = ask({type: 'snapshot', day}).then(reply => {synced = true; return reply;});
+    const cached = (await ask({type: 'snapshot.cached', day})).data;
+    assert.equal(cached.syncing, true);
+    assert.equal(cached.day.hours, 1);
+    assert.equal((await ask({type: 'settings'})).ok, true);
+    assert.equal((await ask({type: 'odoo.settings'})).ok, true);
+    assert.equal((await ask({type: 'tasks.snapshot'})).ok, true);
+    // A month without stored data is unknown, not zero, and is not fetched here.
+    const empty = (await ask({type: 'snapshot.cached', day: '2026-07-01'})).data;
+    assert.equal(empty.syncing, true);
+    assert.equal(empty.month.hours, null);
+    assert.equal(synced, false);
+    release();
+    assert.equal((await slow).data.day.hours, 2);
+    assert.equal((await ask({type: 'snapshot.cached', day})).data.syncing, false);
+  } finally {globalThis.fetch = originalFetch;}
+});
+
+test('popup reload renders stored data before GitLab responds and ignores results for another day', async () => {
+  const source = fs.readFileSync(new URL('../src/popup.js', import.meta.url), 'utf8');
+  const code = source.slice(source.indexOf('async function reload('), source.indexOf('function renderOdooAutomation('));
+  const anchor = {value: day}, rendered = [], sent = [];
+  let finish, fail, syncing = true;
+  const reload = new Function('$', 'send', 'rendered', `
+    let snapshot = null;
+    const render = data => {snapshot = data; rendered.push(data);};
+    ${code}
+    return reload;
+  `)(() => anchor, message => {
+    sent.push(message.type);
+    return message.type === 'snapshot.cached' ? Promise.resolve({from: 'cache', syncing})
+      : new Promise((resolve, reject) => {finish = resolve; fail = reject;});
+  }, rendered);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+
+  let pending = reload();
+  await settle();
+  assert.deepEqual(rendered, [{from: 'cache', syncing: true}]);
+  finish({from: 'gitlab'});
+  await pending;
+  assert.equal(rendered.at(-1).from, 'gitlab');
+
+  pending = reload();
+  await settle();
+  fail(new Error('Offline'));
+  await assert.rejects(pending, /Offline/);
+  assert.deepEqual(rendered.at(-1), {from: 'cache', syncing: false, error: 'Offline'});
+
+  let released = false;
+  pending = reload(false, {background: true}).then(() => {released = true;});
+  await settle();
+  assert.equal(released, true);
+  anchor.value = '2026-10-02';
+  const count = rendered.length;
+  finish({from: 'gitlab'});
+  await settle();
+  assert.equal(rendered.length, count);
+
+  syncing = false; sent.length = 0;
+  await reload();
+  assert.deepEqual(sent, ['snapshot.cached']);
+});
+
 test('automatic Odoo attendance is opt-in, binds the employee and performs each scheduled action once', async () => {
   const originalFetch = globalThis.fetch;
   const at = (time, day = '2026-10-08') => new Date(`${day}T${time}:00+07:00`);
@@ -1483,7 +1557,7 @@ test('automatic evening checkout also syncs missing hours when its separate alar
       last_check_out: checkedOut ? '2026-10-01 11:00:00' : false,
     }})};
   };
-  const drain = () => new Promise(resolve => events.message({type: 'settings'}, {id: 'test-extension'}, resolve));
+  const drain = () => new Promise(resolve => events.message({type: 'queue.drain'}, {id: 'test-extension'}, resolve));
   try {
     hoursAlarm = undefined;
     replyPages.push(page([log('checkout', `${day}T09:00:00+07:00`, 3 * 3600)]));
@@ -1519,7 +1593,7 @@ test('a fresh service worker restores the checkout alarm and syncs when it fires
   // Attendance availability must not affect the separate GitLab checkout check.
   globalThis.fetch = (url, options) => url.startsWith(ODOO_URL)
     ? Promise.reject(new Error('Odoo offline')) : originalFetch(url, options);
-  const drain = () => new Promise(resolve => events.message({type: 'settings'}, {id: 'test-extension'}, resolve));
+  const drain = () => new Promise(resolve => events.message({type: 'queue.drain'}, {id: 'test-extension'}, resolve));
   try {
     hoursAlarm = undefined;
     await import('../src/background.js?checkout-cold-start');
@@ -1821,6 +1895,15 @@ test('UNPLANNED labels classify only work items, including later label pages, in
   const sheet = workbook.getWorksheet('Báo cáo công việc');
   assert.deepEqual([6, 7, 8].map((row) => sheet.getCell(`I${row}`).value), ['Phát sinh', 'Kế hoạch', 'Kế hoạch']);
   assert.equal(sheet.getCell('M7').value.formula, 'COUNTIF(I6:I9,"Phát sinh")');
+});
+
+test('i18n keys are unique within each language and match across languages', () => {
+  const source = fs.readFileSync(new URL('../src/i18n.js', import.meta.url), 'utf8');
+  const split = source.indexOf('\n  en: {');
+  const [vi, en] = [source.slice(0, split), source.slice(split)].map(part => [...part.matchAll(/^    '([\w.]+)':/gm)].map(match => match[1]));
+  for (const keys of [vi, en]) assert.deepEqual(keys.filter((key, i) => keys.indexOf(key) !== i), []);
+  assert.ok(vi.length > 0);
+  assert.deepEqual([...vi].sort(), [...en].sort());
 });
 
 test('i18n dictionary supports English and Vietnamese switching and config preservation', () => {
@@ -2507,4 +2590,116 @@ test('opening personal Tasks only reads cache even when missing, expired or offl
   local.config.projects = [{url:'other/project', project:'Other'}];
   assert.deepEqual((await handleMessage({type:'tasks.snapshot'})).items, []);
   assert.equal(fetches.length, count);
+});
+
+test('immersive dashboard shows each result as it arrives and ignores superseded refreshes', async () => {
+  const source = fs.readFileSync(new URL('../src/immersive.js', import.meta.url), 'utf8');
+  const code = source.slice(source.indexOf('let refreshRun = 0;'), source.indexOf('function getTracked('));
+  const shown = [], waiting = {}, nodes = {};
+  const $ = id => nodes[id] ||= {disabled: false, classList: {add() {}, remove() {}}};
+  const send = message => {
+    if (message.type === 'snapshot.cached') return Promise.resolve({day: message.day, from: 'cache', name: 'Me', username: 'me', syncing: true, syncedAt: 'old'});
+    if (message.type === 'settings') return Promise.resolve({config: {}});
+    if (message.type === 'odoo.settings') return Promise.resolve({config: {enabled: true}, from: 'cache'});
+    if (message.type === 'tasks.snapshot' && !message.force) return Promise.resolve({from: 'cache'});
+    return new Promise((resolve, reject) => {waiting[`${message.type}:${message.day || ''}`] = {resolve, reject};});
+  };
+  const ui = new Function('$', 'send', 'shown', `
+    let currentDay = '2026-10-01', currentSnapshot, currentTasksSnapshot, currentOdooSnapshot, currentSettings;
+    const renderDailyGauge = data => shown.push(['hours', data.from, data.day, data.error]);
+    const renderTasks = data => shown.push(['tasks', data.from]), renderOdoo = data => shown.push(['odoo', data.from]);
+    const renderMonthlyKPI = () => {}, renderAllocation = () => {}, renderDailyReport = () => {}, renderTimelogsAndNotes = () => {};
+    ${code}
+    return {refreshAllData, go(day) {currentDay = day;}};
+  `)($, send, shown);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+
+  let pending = ui.refreshAllData(true);
+  await settle();
+  assert.deepEqual(shown.map(row => row.slice(0, 2)), [['hours', 'cache'], ['tasks', 'cache'], ['odoo', 'cache']]);
+  assert.equal($('btn-generate-report').disabled, true);
+  waiting['snapshot:2026-10-01'].resolve({day: '2026-10-01', from: 'gitlab', name: 'Me', username: 'me'});
+  await settle();
+  // Tasks and Odoo are still loading.
+  assert.deepEqual(shown.at(-1).slice(0, 2), ['hours', 'gitlab']);
+  assert.equal($('btn-generate-report').disabled, true);
+  assert.equal($('chk-report-include-missing').disabled, true);
+  waiting['tasks.snapshot:'].resolve({from: 'gitlab'});
+  await settle();
+  assert.deepEqual(shown.at(-1), ['tasks', 'gitlab']);
+  assert.equal($('btn-generate-report').disabled, false);
+  assert.equal($('chk-report-include-missing').disabled, false);
+  waiting['odoo.refresh:'].resolve({from: 'odoo'});
+  await pending;
+  assert.deepEqual(shown.at(-1), ['odoo', 'odoo']);
+
+  pending = ui.refreshAllData();
+  await settle();
+  waiting['snapshot:2026-10-01'].resolve({username: 'old', from: 'gitlab'});
+  await pending;
+  const oldProfile = waiting['user.profile:'];
+  pending = ui.refreshAllData();
+  await settle();
+  ui.go('2026-10-02');
+  const next = ui.refreshAllData();
+  await settle();
+  const count = shown.length;
+  oldProfile.resolve({name: 'Old account'});
+  await settle();
+  assert.equal($('user-greeting').textContent, 'Xin chào, Me');
+  waiting['snapshot:2026-10-01'].resolve({day: '2026-10-01', from: 'gitlab'});
+  await pending;
+  assert.equal(shown.length, count);
+  waiting['snapshot:2026-10-02'].reject(new Error('Offline'));
+  await next;
+  assert.deepEqual(shown.at(-1), ['hours', 'cache', '2026-10-02', 'Offline']);
+});
+
+test('immersive note drafts and pending saves stay separate across rapid day changes', async () => {
+  const source = fs.readFileSync(new URL('../src/immersive.js', import.meta.url), 'utf8');
+  const code = source.slice(source.indexOf('function showNote('), source.indexOf('// ===', source.indexOf('function showNote(')));
+  const timers = new Set(), sent = [], nodes = {};
+  const ui = new Function('$', 'send', 'setTimeout', 'clearTimeout', `
+    const pendingNotes = new Map(), currentSnapshot = {profile: 'me', notes: {}};
+    let currentDay;
+    ${code}
+    return {queueNoteSave, go(day) {currentDay = day; showNote(currentSnapshot);}};
+  `)(id => nodes[id] ||= {}, async msg => {sent.push(msg); return {saved: true};},
+    fn => {timers.add(fn); return fn;}, fn => timers.delete(fn));
+  ui.go('2026-10-01');
+  ui.queueNoteSave('first');
+  ui.queueNoteSave('revised');
+  ui.go('2026-10-02');
+  ui.queueNoteSave('second');
+  ui.go('2026-10-01');
+  assert.equal(nodes['daily-note-text'].value, 'revised');
+  for (const save of timers) await save();
+  assert.deepEqual(sent.map(m => [m.day, m.text]), [['2026-10-01', 'revised'], ['2026-10-02', 'second']]);
+  ui.go('2026-10-02');
+  assert.equal(nodes['daily-note-text'].value, 'second');
+});
+
+test('open day breakdown refreshes totals without replacing the note draft', () => {
+  const source = fs.readFileSync(new URL('../src/popup.js', import.meta.url), 'utf8');
+  const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+  const nodes = {};
+  const $ = id => nodes[id] ||= {style: {}, replaceChildren() {}, appendChild() {}};
+  const refresh = new Function('$', `
+    const document = {createElement: () => ({})};
+    const t = String, shortDay = String, fullDayLabel = String, formatHours = String;
+    const getTracked = item => item, updateNoteStatus = () => {}, updateModalState = () => {};
+    const noteDrafts = new Map([['me|2026-10-01', 'draft']]);
+    let currentBreakdownScope = 'day', currentBreakdownDate = null, noteDay, snapshot;
+    ${section('function renderDayNote(', 'function updateNoteStatus(')}
+    ${section('function openBreakdownModal(', "for (const kind of ['work', 'leave'])")}
+    return total => {
+      snapshot = {profile: 'me', date: '2026-10-01', day: {total, work: total, leave: 0}};
+      ${section("if (currentBreakdownScope && !", '// Top Work Hours Metrics')}
+    };
+  `)($);
+  refresh(5);
+  assert.equal($('breakdown-total-val').textContent, '5');
+  refresh(8);
+  assert.equal($('breakdown-total-val').textContent, '8');
+  assert.equal($('day-note').value, 'draft');
 });

@@ -93,11 +93,6 @@ function applyI18n(lang = currentLang) {
   }
   renderOdoo();
   renderTasks();
-
-  // Refresh active breakdown modal if open
-  if (currentBreakdownScope && $('modal-breakdown') && !$('modal-breakdown').hidden) {
-    openBreakdownModal(currentBreakdownScope, currentBreakdownDate);
-  }
 }
 
 async function setAppLanguage(lang) {
@@ -343,7 +338,7 @@ function selectDay(dayStr) {
     $('manual-day').value = dayStr;
   }
   updateDateDisplays();
-  void act(() => reload());
+  void act(() => reload(false, {background: true}));
 }
 
 /**
@@ -441,7 +436,11 @@ function render(data) {
   const statusDot = $('status-dot');
   const statusText = $('status-text');
 
-  if (data.error) {
+  if (data.syncing) {
+    statusDot.className = 'status-dot syncing';
+    statusText.textContent = t('header.syncing');
+    statusText.title = t('header.syncing');
+  } else if (data.error) {
     statusDot.className = 'status-dot error';
     statusText.textContent = data.error;
     statusText.title = data.error;
@@ -464,7 +463,9 @@ function render(data) {
       $('selected-day-note-badge').title = `${t('calendar.legend_note')}: ${data.notes[data.date]}`;
     }
   }
-  if (noteDay && !$('modal-breakdown').hidden) renderDayNote(data, noteDay);
+  if (currentBreakdownScope && !$('modal-breakdown').hidden) {
+    openBreakdownModal(currentBreakdownScope, currentBreakdownDate);
+  }
 
   // Top Work Hours Metrics (Combined Tracking Time: Work + Leave)
   // 1. Day Card
@@ -665,7 +666,8 @@ function renderDayNote(data, day) {
   const key = `${data.profile}|${day}`;
   const saved = data.notes?.[day] || '';
   $('day-note-date').textContent = `${shortDay(day)}/${day.slice(0, 4)}`;
-  $('day-note').value = noteDrafts.has(key) ? noteDrafts.get(key) : saved;
+  const value = noteDrafts.get(key) ?? saved;
+  if ($('day-note').value !== value) $('day-note').value = value;
   updateNoteStatus(saved);
 }
 
@@ -1211,11 +1213,32 @@ function updateProjectFilterOptions() {
 /**
  * Reload snapshot from background worker
  */
-async function reload(force = false) {
+async function reload(force = false, {background = false} = {}) {
   const targetDay = $('anchor').value;
-  const data = await send({type: 'snapshot', day: targetDay, force});
-  if ($('anchor').value === targetDay) {
-    render(data);
+  if (!force) {
+    const cached = await send({type: 'snapshot.cached', day: targetDay});
+    if ($('anchor').value !== targetDay) return;
+    render(cached);
+    if (!cached.syncing) return;
+  }
+  if (background) refreshInBackground(targetDay);
+  else await fetchSnapshot(targetDay, force);
+}
+
+function refreshInBackground(day) {
+  void fetchSnapshot(day).catch(error => {
+    if ($('anchor').value === day) showToast(error.message, 'error', 4500);
+  });
+}
+
+// Cached data is already on screen; replace it once GitLab responds.
+async function fetchSnapshot(day, force = false) {
+  try {
+    const data = await send({type: 'snapshot', day, force});
+    if ($('anchor').value === day) render(data);
+  } catch (error) {
+    if (snapshot?.syncing && $('anchor').value === day) render({...snapshot, syncing: false, error: error.message});
+    throw error;
   }
 }
 
@@ -2679,7 +2702,7 @@ for (const kind of ['work', 'leave']) {
     const day = currentBreakdownDate || snapshot.date;
     closeBreakdownModal();
     $('anchor').value = day;
-    await reload();
+    await reload(false, {background: true});
     if (kind === 'work') {
       resetManualForm();
       switchTab('logs');
@@ -2773,7 +2796,7 @@ $('settings-language')?.addEventListener('change', (e) => {
    ============================================================ */
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes.profiles && !busy) {
-    void act(() => reload());
+    void act(() => reload(false, {background: true}));
   }
 });
 
@@ -2804,10 +2827,10 @@ void act(async () => {
     }
   }
 
-  // Load Odoo settings and the initial snapshot concurrently to eliminate sequential network/IPC wait
+  // Show stored data first; GitLab and Odoo can take a long time to respond.
   const [odooSettingsRes, snapshotData] = await Promise.all([
     send({type: 'odoo.settings'}),
-    send({type: 'snapshot', day: $('anchor').value, force: false}),
+    send({type: 'snapshot.cached', day: $('anchor').value}),
   ]);
 
   odooSnapshot = odooSettingsRes;
@@ -2821,6 +2844,11 @@ void act(async () => {
 
   if ($('anchor').value === initialToday) {
     render(snapshotData);
+  }
+
+  if (snapshotData.syncing) {
+    // Not awaited: the dashboard must stay usable while GitLab responds.
+    refreshInBackground(initialToday);
   }
 
   if (settings.config) void loadTasks();
@@ -2958,6 +2986,10 @@ function setDailyReportStatus(key) {
   status.textContent = key ? t(key) : '';
 }
 
+// A report is generated once per day, so without a saved draft it waits for synced data.
+let dailyReportWaiting = false;
+let dailyReportRun = null;
+
 async function renderDailyReport(data) {
   const key = data.configured ? `daily-report:${data.profile}:${data.date}` : null;
   const warning = data.error ? t('allocation.stale') : !data.syncedAt ? t('allocation.pending') : '';
@@ -2971,7 +3003,9 @@ async function renderDailyReport(data) {
       toggle.checked = storedPref.dailyReportIncludeMissing;
     }
   } catch {}
-  if (key === dailyReportKey) return;
+  if (key === dailyReportKey && (!dailyReportWaiting || data.syncing)) return;
+  const run = dailyReportRun = {};
+  dailyReportWaiting = Boolean(data.syncing);
   dailyReportKey = key;
   $('daily-report-tasks-warning').hidden = true;
   $('daily-report-text').value = '';
@@ -2981,13 +3015,15 @@ async function renderDailyReport(data) {
   try {
     await dailyReportSave.catch(() => {});
     const stored = await chrome.storage.local.get(key);
+    if (dailyReportRun !== run || (dailyReportWaiting && typeof stored[key] !== 'string')) return;
+    dailyReportWaiting = false;
     const generated = await generateDailyReport(data, key);
-    if (dailyReportKey !== key) return;
+    if (dailyReportRun !== run) return;
     $('daily-report-text').value = typeof stored[key] === 'string' ? stored[key] : generated;
     setDailyReportStatus(typeof stored[key] === 'string' ? 'daily.saved' : '');
     for (const id of ['daily-report-text', 'daily-report-copy', 'daily-report-generate']) $(id).disabled = false;
   } catch (error) {
-    if (dailyReportKey !== key) return;
+    if (dailyReportRun !== run) return;
     dailyReportKey = null;
     showToast(error.message, 'error');
   }
@@ -3020,7 +3056,7 @@ $('daily-report-include-missing')?.addEventListener('change', async (e) => {
   try {
     await chrome.storage.local.set({ dailyReportIncludeMissing: isChecked });
   } catch {}
-  if (!snapshot?.configured || !dailyReportKey) return;
+  if (!snapshot?.configured || !dailyReportKey || dailyReportWaiting) return;
   const key = dailyReportKey;
   const currentVal = $('daily-report-text')?.value;
   if (currentVal) {

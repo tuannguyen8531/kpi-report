@@ -1053,64 +1053,114 @@ function setAnchorDate(day) {
 // 4. DATA LOADING & RENDERING
 // ==========================================================================
 
-async function refreshAllData(force = false) {
-  const syncBtn = $('btn-sync');
-  if (syncBtn) syncBtn.classList.add('is-syncing');
+let refreshRun = 0;
+let refreshing = false;
+// Text typed but not yet saved; data arriving meanwhile must not replace it.
+const pendingNotes = new Map();
 
-  try {
-    const [snapshot, tasks, odoo, settings] = await Promise.all([
-      send({ type: 'snapshot', day: currentDay, force }).catch(e => {
-        console.error('Snapshot load failed', e);
-        return null;
-      }),
-      send({ type: 'tasks.snapshot', force }).catch(e => {
-        console.error('Tasks load failed', e);
-        return null;
-      }),
-      force && currentOdooSnapshot?.config?.enabled
-        ? send({ type: 'odoo.refresh' }).catch(() => send({ type: 'odoo.settings' }).catch(() => null))
-        : send({ type: 'odoo.settings' }).catch(() => null),
-      send({ type: 'settings' }).catch(() => null),
-    ]);
-
-    currentSnapshot = snapshot;
-    currentTasksSnapshot = tasks;
-    currentOdooSnapshot = odoo;
-    currentSettings = settings;
-
-    // Greeting
-    const greeting = $('user-greeting');
-    if (greeting) {
-      const displayName = snapshot?.name || settings?.config?.name || snapshot?.username || settings?.config?.username;
-      if (displayName) {
-        greeting.textContent = `Xin chào, ${displayName}`;
-      } else {
-        greeting.textContent = 'Chưa kết nối tài khoản GitLab';
-      }
-    }
-
-    if ((snapshot?.username || settings?.config?.username) && (!snapshot?.name || snapshot.name === snapshot.username)) {
-      send({ type: 'user.profile' }).then(profile => {
-        if (profile?.name && greeting) {
-          greeting.textContent = `Xin chào, ${profile.name}`;
-          if (currentSnapshot) currentSnapshot.name = profile.name;
-        }
-      }).catch(() => {});
-    }
-
-    renderDailyGauge(snapshot);
-    renderMonthlyKPI(snapshot);
-    renderOdoo(odoo);
-    renderAllocation(snapshot);
-    renderTasks(tasks);
-    renderDailyReport(snapshot);
-    renderTimelogsAndNotes(snapshot);
-  } finally {
-    if (syncBtn) syncBtn.classList.remove('is-syncing');
+function setReportGenerationDisabled(disabled) {
+  for (const id of ['btn-generate-report', 'chk-report-include-missing']) {
+    if ($(id)) $(id).disabled = disabled;
   }
 }
 
-// Helper: Calculate total tracked time (work + leave)
+function showSnapshot(snapshot) {
+  currentSnapshot = snapshot;
+  const config = currentSettings?.config;
+  const greeting = $('user-greeting');
+  const displayName = snapshot?.name || config?.name || snapshot?.username || config?.username;
+  if (greeting) greeting.textContent = displayName ? `Xin chào, ${displayName}` : 'Chưa kết nối tài khoản GitLab';
+
+  renderDailyGauge(snapshot);
+  renderMonthlyKPI(snapshot);
+  if (snapshot?.syncing && !snapshot.syncedAt) {
+    // Nothing stored for this period yet: unknown, not zero.
+    for (const id of ['daily-gauge-hours', 'monthly-total-hours']) {
+      if ($(id)) $(id).textContent = '—';
+    }
+  }
+  renderAllocation(snapshot);
+  renderDailyReport(snapshot);
+  renderTimelogsAndNotes(snapshot);
+}
+
+function refreshUserName(isCurrent) {
+  const username = currentSnapshot?.username || currentSettings?.config?.username;
+  if (!username || (currentSnapshot?.name && currentSnapshot.name !== currentSnapshot.username)) return;
+  send({ type: 'user.profile' }).then(profile => {
+    if (!isCurrent() || !profile?.name) return;
+    if ($('user-greeting')) $('user-greeting').textContent = `Xin chào, ${profile.name}`;
+    if (currentSnapshot) currentSnapshot.name = profile.name;
+  }).catch(() => {});
+}
+
+// Shows stored data first, then updates each part as soon as its own request completes.
+async function refreshAllData(force = false) {
+  const run = ++refreshRun, day = currentDay;
+  const isCurrent = () => run === refreshRun;
+  const read = (message) => send(message).catch(e => {
+    console.error(`${message.type} failed`, e);
+    return null;
+  });
+  refreshing = true;
+  $('btn-sync')?.classList.add('is-syncing');
+  setReportGenerationDisabled(true);
+
+  try {
+    const [cached, tasks, odoo, settings] = await Promise.all([
+      read({ type: 'snapshot.cached', day }),
+      read({ type: 'tasks.snapshot' }),
+      read({ type: 'odoo.settings' }),
+      read({ type: 'settings' }),
+    ]);
+    if (!isCurrent()) return;
+    currentSettings = settings;
+    currentTasksSnapshot = tasks;
+    currentOdooSnapshot = odoo;
+    showSnapshot(cached);
+    renderTasks(tasks);
+    renderOdoo(odoo);
+
+    const updates = [];
+    if (force || !cached || cached.syncing) {
+      updates.push(send({ type: 'snapshot', day, force })
+        .catch(e => ({ ...cached, syncing: false, error: e.message }))
+        .then(data => {
+          if (!isCurrent()) return;
+          showSnapshot(data);
+          refreshUserName(isCurrent);
+        }));
+    } else {
+      refreshUserName(isCurrent);
+    }
+    if (force) {
+      updates.push(read({ type: 'tasks.snapshot', force }).then(data => {
+        if (!isCurrent() || !data) return;
+        currentTasksSnapshot = data;
+        renderTasks(data);
+      }));
+    }
+    // Reports use both timelogs and Tasks, independently of Odoo.
+    const reportReady = Promise.all(updates).then(() => {
+      if (isCurrent()) setReportGenerationDisabled(false);
+    });
+    const odooUpdate = force && odoo?.config?.enabled
+      ? read({ type: 'odoo.refresh' }).then(data => {
+          if (!isCurrent() || !data) return;
+          currentOdooSnapshot = data;
+          renderOdoo(data);
+        })
+      : null;
+    await Promise.all([reportReady, odooUpdate]);
+  } finally {
+    if (isCurrent()) {
+      refreshing = false;
+      $('btn-sync')?.classList.remove('is-syncing');
+      setReportGenerationDisabled(false);
+    }
+  }
+}
+
 function getTracked(item) {
   const work = item?.hours ?? null;
   const leave = item?.leaveHours ?? 0;
@@ -2110,7 +2160,6 @@ async function renderDailyReport(snapshot) {
 // Render Card 8: Timelogs stream & Notes
 async function renderTimelogsAndNotes(snapshot) {
   const feedList = $('timelogs-feed-list');
-  const noteEditor = $('daily-note-text');
   const streamBadge = $('stream-count-badge');
 
   if (!snapshot) return;
@@ -2165,10 +2214,47 @@ async function renderTimelogsAndNotes(snapshot) {
     }
   }
 
-  // Load Note (from synchronized snapshot.notes matching classic popup)
-  if (noteEditor) {
-    noteEditor.value = snapshot?.notes?.[currentDay] || '';
-  }
+  showNote(snapshot);
+}
+
+function showNote(snapshot) {
+  const editor = $('daily-note-text');
+  if (!editor) return;
+  const draft = pendingNotes.get(`${snapshot.profile}|${currentDay}`);
+  const value = draft?.text ?? snapshot.notes?.[currentDay] ?? '';
+  if (editor.value !== value) editor.value = value;
+  const label = $('note-save-status');
+  if (label) label.textContent = draft?.status ?? 'Tự động lưu';
+}
+
+function queueNoteSave(text) {
+  const day = currentDay, profile = currentSnapshot?.profile;
+  if (!profile) return;
+  const key = `${profile}|${day}`;
+  clearTimeout(pendingNotes.get(key)?.timer);
+  const draft = {text, status: 'Đang lưu...'};
+  pendingNotes.set(key, draft);
+  const label = $('note-save-status');
+  if (label) label.textContent = draft.status;
+  draft.timer = setTimeout(async () => {
+    try {
+      const result = await send({type: 'note.save', day, profile, text});
+      if (pendingNotes.get(key) !== draft) return;
+      pendingNotes.delete(key);
+      const saved = result.unlocked ? result.text : text;
+      if (currentSnapshot?.profile === profile && currentSnapshot.notes) {
+        if (saved.trim()) currentSnapshot.notes[day] = saved;
+        else delete currentSnapshot.notes[day];
+      }
+      draft.status = 'Đã lưu';
+      if (result.unlocked && currentSnapshot?.profile === profile && currentDay === day) showNote(currentSnapshot);
+    } catch (err) {
+      if (pendingNotes.get(key) !== draft) return;
+      draft.status = 'Lỗi lưu';
+      console.error('Note auto-save failed', err);
+    }
+    if (label && currentSnapshot?.profile === profile && currentDay === day) label.textContent = draft.status;
+  }, 600);
 }
 
 // ==========================================================================
@@ -2670,32 +2756,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   // Daily note auto-save via background note.save (100% interoperable with classic popup)
-  let noteDebounceTimer = null;
-  $('daily-note-text')?.addEventListener('input', (e) => {
-    const text = e.target.value;
-    const label = $('note-save-status');
-    if (label) label.textContent = 'Đang lưu...';
-    clearTimeout(noteDebounceTimer);
-    noteDebounceTimer = setTimeout(async () => {
-      try {
-        if (!currentSnapshot?.profile) return;
-        await send({
-          type: 'note.save',
-          day: currentDay,
-          profile: currentSnapshot.profile,
-          text,
-        });
-        if (currentSnapshot.notes) {
-          if (text.trim()) currentSnapshot.notes[currentDay] = text;
-          else delete currentSnapshot.notes[currentDay];
-        }
-        if (label) label.textContent = 'Đã lưu';
-      } catch (err) {
-        if (label) label.textContent = 'Lỗi lưu';
-        console.error('Note auto-save failed', err);
-      }
-    }, 600);
-  });
+  $('daily-note-text')?.addEventListener('input', e => queueNoteSave(e.target.value));
 
   // 8. Dock Action Center
   // Excel Export
@@ -2752,6 +2813,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (area === 'local' && changes.dailyReportIncludeMissing) {
         const chk = $('chk-report-include-missing');
         if (chk) chk.checked = changes.dailyReportIncludeMissing.newValue !== false;
+      }
+      // Show timelogs fetched by the background sync or another extension page.
+      const profile = currentSnapshot?.profile;
+      if (area === 'local' && profile && changes.profiles && !refreshing) {
+        const caches = (profiles) => JSON.stringify(profiles?.[profile]?.caches);
+        if (caches(changes.profiles.oldValue) !== caches(changes.profiles.newValue)) void refreshAllData(false);
       }
     });
   }

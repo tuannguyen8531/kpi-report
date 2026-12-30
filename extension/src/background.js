@@ -447,7 +447,7 @@ export async function refreshPersonalTasks(force = false) {
   return {configured:true,profile:config.profile,items:cache?.items||[],syncedAt:cache?.syncedAt||null,error:cache?.error||null};
 }
 
-async function synchronize(day, force = false) {
+async function synchronize(day, force = false, cachedOnly = false) {
   const stored = await chrome.storage.local.get(['config', 'profiles']);
   const config = stored.config;
   if (!config?.profile) return {configured: false};
@@ -457,7 +457,8 @@ async function synchronize(day, force = false) {
   const key = `${timeZone}|${range.start}/${range.end}`;
   let cache = profile.caches[key]?.taskOnly === true ? profile.caches[key] : undefined;
   const token = await getToken();
-  if (force || !cache || Date.now() - Date.parse(cache.attemptedAt || cache.syncedAt || '') >= SYNC_MINUTES * 60000) {
+  const syncNeeded = force || !cache || Date.now() - Date.parse(cache.attemptedAt || cache.syncedAt || '') >= SYNC_MINUTES * 60000;
+  if (syncNeeded && !cachedOnly) {
     try {
       if (!token) throw new Error('Re-enter your token to resume GitLab sync.');
       const logs = [], seen = new Set();
@@ -495,7 +496,7 @@ async function synchronize(day, force = false) {
   const snapshot = makeSnapshot(day, cache?.syncedAt ? cache : null, profile.leaves, profile.manualEntries);
   snapshot.error = cache?.error || null;
   const notes = Object.fromEntries(Object.entries(profile.notes || {}).filter(([date]) => date >= range.monthStart && date < range.monthEnd));
-  return {...snapshot, notes, manualRevision: profile.manualRevision || '', profile: config.profile, configured: true, username: config.username, name: config.name || config.username, needsToken: !token};
+  return {...snapshot, notes, manualRevision: profile.manualRevision || '', profile: config.profile, configured: true, username: config.username, name: config.name || config.username, needsToken: !token, ...(cachedOnly ? {syncing: syncNeeded} : {})};
 }
 
 export async function handleMessage(message) {
@@ -609,6 +610,7 @@ export async function handleMessage(message) {
       await remindMissingHours(new Date(), snapshot);
       return snapshot;
     }
+    case 'snapshot.cached': return synchronize(message.day || today(), false, true);
     case 'snapshot': return synchronize(message.day || today(), Boolean(message.force));
     case 'note.unlock':
     case 'note.save': {
@@ -821,9 +823,12 @@ export async function handleMessage(message) {
   }
 }
 
+// These only read storage, so they must not wait behind network requests in the shared queue.
+const isStorageRead = (message) => ['settings', 'odoo.settings', 'snapshot.cached'].includes(message.type) ||
+  (message.type === 'tasks.snapshot' && !message.force);
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== chrome.runtime.id) return false;
-  serial(() => handleMessage(message)).then((data) => reply({ok: true, data}),
+  (isStorageRead(message) ? handleMessage(message) : serial(() => handleMessage(message))).then((data) => reply({ok: true, data}),
     (error) => reply({ok: false, error: error instanceof Error ? error.message : 'The action failed.'}));
   return true;
 });

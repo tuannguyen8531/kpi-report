@@ -731,7 +731,7 @@ test('Odoo repeats every ten minutes within the window and stops after completio
   } finally {globalThis.fetch = originalFetch;}
 });
 
-test('unreachable Odoo warns at every check until attendance is confirmed, including automation without reminders', async () => {
+test('unreachable Odoo sends one plain reminder per milestone, and warns only with automation', async () => {
   const originalFetch = globalThis.fetch, originalClear = chrome.notifications.clear;
   const at = (time) => new Date(`2026-10-08T${time}:00+07:00`);
   const cleared = [];
@@ -747,27 +747,25 @@ test('unreachable Odoo warns at every check until attendance is confirmed, inclu
     await refreshOdoo(at('08:30'));
     assert.equal(notifications.length, 0);
     for (const time of ['08:30', '08:31', '08:40', '08:50', '09:00', '09:01']) await refreshOdoo(at(time), true);
-    assert.deepEqual(notifications.map(n => n.id), [0, 1, 2, 3].map(tick => `odoo-failed:2026-10-08:0:${tick}`));
-    assert.ok(notifications.every(n => n.requireInteraction));
-    assert.match(notifications[0].title, /check-in · 08:30/);
-    assert.match(notifications[0].message, /Không đọc được trạng thái Odoo/);
-    assert.ok(cleared.includes('odoo-failed:2026-10-08:0:2'));
-    events.notificationClick('odoo-failed:2026-10-08:0:3');
+    assert.deepEqual(notifications.map(n => n.id), ['odoo-attendance:0:0']);
+    assert.equal(notifications[0].requireInteraction, undefined);
+    assert.equal(notifications[0].buttons, undefined);
+    assert.match(notifications[0].title, /Check-in · 08:30/);
+    assert.match(notifications[0].message, /Đến giờ check-in/);
+    events.notificationClick('odoo-attendance:0:0');
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(openedTabs.at(-1).url, `${ODOO_URL}/web`);
 
     // Once checkout is confirmed, losing the network must not warn about it again.
     await refreshOdoo(at('12:00'), true);
-    assert.equal(notifications.length, 5);
-    assert.match(notifications.at(-1).title, /check-out · 12:00/);
+    assert.equal(notifications.length, 2);
+    assert.match(notifications.at(-1).title, /Check-out · 12:00/);
     assert.equal(odooReminderAlarm.when, at('12:10').getTime());
-    cleared.length = 0;
     result = {id: 7, attendance_state: 'checked_out', last_check_in: '2026-10-08 01:00:00', last_check_out: '2026-10-08 05:05:00'};
     await refreshOdoo(at('12:10'), true);
-    assert.ok(cleared.includes('odoo-failed:2026-10-08:1:0'));
     result = null;
     await refreshOdoo(at('12:20'), true);
-    assert.equal(notifications.length, 5);
+    assert.equal(notifications.length, 2);
     assert.equal(odooReminderAlarm.when, at('13:30').getTime());
 
     // Automation with reminders disabled still warns, then checks in once reconnected.
@@ -779,8 +777,14 @@ test('unreachable Odoo warns at every check until attendance is confirmed, inclu
     const start = attendanceDeadlines(local.odooConfig, '2026-10-08')[0];
     await refreshOdoo(new Date(start), true);
     assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].requireInteraction, true);
     assert.match(notifications[0].message, /Unable to read Odoo attendance/);
     assert.equal(odooReminderAlarm.when, start + 10 * 60000);
+    events.notificationClick(notifications[0].id);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(openedTabs.length, 2);
+    await refreshOdoo(new Date(start + 5 * 60000), true);
+    assert.equal(notifications.length, 1);
     result = {id: 7, attendance_state: 'checked_out', last_check_in: false};
     await refreshOdoo(new Date(start + 10 * 60000), true);
     assert.equal(writes, 1);

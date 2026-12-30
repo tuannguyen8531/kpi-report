@@ -65,7 +65,8 @@ Reminders use the system timezone. The browser must be running and notifications
 Supports Odoo 17 through your existing login in the same browser. In **Settings → Odoo**, enter the server URL, then click **Save & Connect**. No Odoo password or cookie is stored.
 
 - Reminders for each attendance time stop once attendance is confirmed.
-- If Odoo cannot be read at an attendance time, a warning shows the cause. Click **Mute this warning today** to silence connection warnings for the day.
+- If Odoo cannot be read and only reminders are on, you get one plain reminder at each attendance time.
+- If Odoo cannot be read while automatic attendance is on, a warning shows the cause. Click **Mute this warning today** to silence connection warnings for the day.
 - Days with 8 or more hours of recorded leave are skipped.
 
 ## Data and privacy

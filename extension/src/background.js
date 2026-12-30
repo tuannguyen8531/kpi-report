@@ -331,7 +331,7 @@ export async function refreshOdoo(now = new Date(), scheduledCheck = false) {
   // Muting covers only an unreachable Odoo, never an attendance action that was already attempted.
   const canMute = data.error === 'unavailable' && !data.autoError;
   const muted = canMute && odooMutedDay === day;
-  if (scheduledCheck && window !== null && failure && !muted && !isCompleted(window) && await chrome.notifications.getPermissionLevel() === 'granted') {
+  if (scheduledCheck && odooConfig.autoAttendance && window !== null && failure && !muted && !isCompleted(window) && await chrome.notifications.getPermissionLevel() === 'granted') {
     const tick = Math.floor((now.getTime() - attendanceDeadlines(odooConfig, day)[window]) / (10 * 60000));
     const key = `${odooConfig.url}|failed|${window}|${odooConfig.times[window]}|${tick}`;
     if (!notified.keys.includes(key)) {
@@ -339,6 +339,21 @@ export async function refreshOdoo(now = new Date(), scheduledCheck = false) {
       await chrome.notifications.create(`odoo-failed:${day}:${window}:${tick}`, {
         type: 'basic', iconUrl: chrome.runtime.getURL('assets/icon.png'), requireInteraction: true,
         ...odooFailureText(failure, window, odooConfig.times[window], language, canMute),
+      });
+      notified.keys.push(key);
+      await chrome.storage.local.set({odooNotified: notified});
+    }
+  }
+  // Without automation an unreadable Odoo is not reported as an error; remind once per milestone instead.
+  if (scheduledCheck && !odooConfig.autoAttendance && odooConfig.reminders && window !== null && failure && !isCompleted(window) && await chrome.notifications.getPermissionLevel() === 'granted') {
+    const key = `${odooConfig.url}|unverified|${window}|${odooConfig.times[window]}`;
+    if (!notified.keys.includes(key)) {
+      setLanguage(language);
+      const action = window % 2 === 0 ? 'check-in' : 'check-out';
+      await chrome.notifications.create(`odoo-attendance:${window}:0`, {
+        type: 'basic', iconUrl: chrome.runtime.getURL('assets/icon.png'),
+        title: `Odoo · ${window % 2 === 0 ? 'Check-in' : 'Check-out'} · ${odooConfig.times[window]}`,
+        message: t('odoo.time_reminder', {action}),
       });
       notified.keys.push(key);
       await chrome.storage.local.set({odooNotified: notified});

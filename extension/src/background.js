@@ -2,6 +2,7 @@ import {PERSONAL_TASKS_QUERY, TASK_PROJECTS_QUERY, normalizePersonalTasks} from 
 import {SYNC_MINUTES, TIMELOG_QUERY, today, addDays, parseDay, periods, validateConfig, projectName, normalizeLogs, validateLeave, validateManualEntry, makeSnapshot, exportCsv} from './core.js';
 import {processProjectData, processOffData, enrichTasks, buildProjectData, formatExcelFilename} from './excel.js';
 import {verifyAttendanceCode, validateOdooConfig, readAttendance, changeAttendance, attendanceDeadlines, attendanceReminder, attendanceWindow, nextAttendanceReminder, formatHoursMinutes} from './odoo.js';
+import {setLanguage, t} from './i18n.js';
 
 const ALARM = 'gitlab-sync';
 const NOTE_ALARM = 'daily-note';
@@ -217,6 +218,28 @@ async function initialize() {
   }
 }
 
+// Failure warnings stay on screen, so keep only the latest one for each milestone.
+async function clearOdooFailures(day, slot) {
+  for (let tick = 0; tick < 4; tick++) await chrome.notifications.clear(`odoo-failed:${day}:${slot}:${tick}`);
+}
+
+// Warnings do not dismiss themselves, so remove them when the settings they came from change.
+async function clearOdooNotifications() {
+  for (const id of Object.keys(await chrome.notifications.getAll())) {
+    if (/^odoo-(?:attendance|failed):/.test(id)) await chrome.notifications.clear(id);
+  }
+}
+
+function odooFailureText(error, slot, time, language, canMute) {
+  setLanguage(language);
+  const action = slot % 2 === 0 ? 'check-in' : 'check-out';
+  return {
+    title: t('odoo.failure_title', {action, time}),
+    message: `${t(`odoo.${error}`)}\n${t('odoo.failure_hint', {action})}`,
+    ...(canMute ? {buttons: [{title: t('odoo.mute_today')}]} : {}),
+  };
+}
+
 export async function refreshOdoo(now = new Date(), scheduledCheck = false) {
   const started = Date.now(), requestedAt = now.getTime();
   const {odooConfig, odooData, odooNotified, odooAutoAttempts, language} = await chrome.storage.local.get(['odooConfig', 'odooData', 'odooNotified', 'odooAutoAttempts', 'language']);
@@ -230,7 +253,12 @@ export async function refreshOdoo(now = new Date(), scheduledCheck = false) {
     odooConfig.autoJitterSeed = crypto.getRandomValues(new Uint32Array(1))[0];
     await chrome.storage.local.set({odooConfig});
   }
-  if (scheduledCheck && attendanceWindow(odooConfig, now) === null) {
+  const {config, profiles, odooMutedDay} = await chrome.storage.local.get(['config', 'profiles', 'odooMutedDay']);
+  const requestedDay = today(now), requestedWindow = attendanceWindow(odooConfig, now);
+  const onLeave = (profiles?.[config?.profile]?.leaves || []).some((leave) => leave.day === requestedDay && leave.hours >= DAILY_HOURS_TARGET);
+  // Keep the alarms running on leave days so deleting the leave entry resumes attendance checks.
+  if (scheduledCheck && (requestedWindow === null || onLeave)) {
+    if (requestedWindow !== null) await clearOdooFailures(requestedDay, requestedWindow);
     const next = nextAttendanceReminder(odooConfig, now);
     if (next !== null) await chrome.alarms.create(ODOO_REMINDER_ALARM, {when: next});
     else await chrome.alarms.clear(ODOO_REMINDER_ALARM);
@@ -250,6 +278,12 @@ export async function refreshOdoo(now = new Date(), scheduledCheck = false) {
   const notified = odooNotified?.day === day ? odooNotified : {day, keys: []};
   notified.completed ||= [];
   const keyFor = (slot) => `${odooConfig.url}|${data.employeeId}|${slot}|${odooConfig.times[slot]}`;
+  // A failed read has no employee ID; rely on completions already recorded for this server and time.
+  // Automation tracks its bound employee, so another signed-in account cannot complete a milestone for it.
+  const trackedEmployee = () => odooConfig.autoAttendance ? odooConfig.autoEmployeeId : data.employeeId;
+  const isCompleted = (slot) => trackedEmployee()
+    ? notified.completed.includes(`${odooConfig.url}|${trackedEmployee()}|${slot}|${odooConfig.times[slot]}`)
+    : notified.completed.some((key) => key.startsWith(`${odooConfig.url}|`) && key.endsWith(`|${slot}|${odooConfig.times[slot]}`));
   let slot = attendanceReminder(odooConfig, data, now);
   if (odooConfig.autoAttendance && !data.error && data.employeeId !== odooConfig.autoEmployeeId) {
     data.autoError = 'account_changed';
@@ -292,7 +326,25 @@ export async function refreshOdoo(now = new Date(), scheduledCheck = false) {
     notified.completed.push(keyFor(window));
     await chrome.storage.local.set({odooNotified: notified});
   }
-  if (scheduledCheck && odooConfig.reminders && slot !== null && !notified.completed.includes(keyFor(slot)) && await chrome.notifications.getPermissionLevel() === 'granted') {
+  const failure = data.error || data.autoError;
+  if (window !== null && (isCompleted(window) || (scheduledCheck && !failure))) await clearOdooFailures(day, window);
+  // Muting covers only an unreachable Odoo, never an attendance action that was already attempted.
+  const canMute = data.error === 'unavailable' && !data.autoError;
+  const muted = canMute && odooMutedDay === day;
+  if (scheduledCheck && window !== null && failure && !muted && !isCompleted(window) && await chrome.notifications.getPermissionLevel() === 'granted') {
+    const tick = Math.floor((now.getTime() - attendanceDeadlines(odooConfig, day)[window]) / (10 * 60000));
+    const key = `${odooConfig.url}|failed|${window}|${odooConfig.times[window]}|${tick}`;
+    if (!notified.keys.includes(key)) {
+      await clearOdooFailures(day, window);
+      await chrome.notifications.create(`odoo-failed:${day}:${window}:${tick}`, {
+        type: 'basic', iconUrl: chrome.runtime.getURL('assets/icon.png'), requireInteraction: true,
+        ...odooFailureText(failure, window, odooConfig.times[window], language, canMute),
+      });
+      notified.keys.push(key);
+      await chrome.storage.local.set({odooNotified: notified});
+    }
+  }
+  if (scheduledCheck && !failure && odooConfig.reminders && slot !== null && !notified.completed.includes(keyFor(slot)) && await chrome.notifications.getPermissionLevel() === 'granted') {
     const start = attendanceDeadlines(odooConfig, day)[slot];
     const tick = Math.floor((now.getTime() - start) / (10 * 60000));
     const key = `${keyFor(slot)}|${tick}`;
@@ -309,7 +361,7 @@ export async function refreshOdoo(now = new Date(), scheduledCheck = false) {
       await chrome.storage.local.set({odooNotified: notified});
     }
   }
-  const completedSlots = odooConfig.times.map((_, i) => i).filter((i) => notified.completed.includes(keyFor(i)));
+  const completedSlots = odooConfig.times.map((_, i) => i).filter(isCompleted);
   const nextReminder = nextAttendanceReminder(odooConfig, now, completedSlots);
   if (nextReminder !== null) await chrome.alarms.create(ODOO_REMINDER_ALARM, {when: nextReminder});
   else await chrome.alarms.clear(ODOO_REMINDER_ALARM);
@@ -465,6 +517,8 @@ export async function handleMessage(message) {
         config.autoJitterSeed = Number.isInteger(existing?.autoJitterSeed) ? existing.autoJitterSeed : crypto.getRandomValues(new Uint32Array(1))[0];
       }
       await chrome.storage.local.set({odooConfig: config});
+      await chrome.storage.local.remove('odooMutedDay');
+      await clearOdooNotifications();
       await chrome.alarms.create(ODOO_ALARM, {periodInMinutes: SYNC_MINUTES});
       await remindMissingHours();
       return refreshOdoo();
@@ -478,12 +532,16 @@ export async function handleMessage(message) {
         delete odooConfig.autoJitterSeed;
         await chrome.storage.local.set({odooConfig});
       }
-      if (!odooConfig?.reminders) await chrome.alarms.clear(ODOO_REMINDER_ALARM);
+      if (!odooConfig?.reminders) {
+        await chrome.alarms.clear(ODOO_REMINDER_ALARM);
+        await clearOdooNotifications();
+      }
       return handleMessage({type: 'odoo.settings'});
     }
     case 'odoo.refresh': return refreshOdoo();
     case 'odoo.disconnect': {
-      await chrome.storage.local.remove(['odooConfig', 'odooData']);
+      await chrome.storage.local.remove(['odooConfig', 'odooData', 'odooMutedDay']);
+      await clearOdooNotifications();
       await chrome.alarms.clear(ODOO_ALARM);
       await chrome.alarms.clear(ODOO_REMINDER_ALARM);
       await chrome.alarms.clear(HOURS_ALARM);
@@ -685,7 +743,8 @@ export async function handleMessage(message) {
       await remindDailyNote();
       await remindMissingHours();
       if (Object.hasOwn(updates, 'odooConfig')) {
-        await chrome.storage.local.remove('odooData');
+        await chrome.storage.local.remove(['odooData', 'odooMutedDay']);
+        await clearOdooNotifications();
         if (updates.odooConfig) await chrome.alarms.create(ODOO_ALARM, {periodInMinutes: SYNC_MINUTES});
         else await chrome.alarms.clear(ODOO_ALARM);
         const next = updates.odooConfig ? nextAttendanceReminder(updates.odooConfig) : null;
@@ -793,7 +852,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 chrome.notifications.onClicked.addListener((id) => {
   void serial(async () => {
-    if (/^odoo-attendance:[0-3](?::[0-3])?$/.test(id)) {
+    if (/^odoo-(?:attendance:[0-3](?::[0-3])?|failed:\d{4}-\d{2}-\d{2}:[0-3]:[0-3])$/.test(id)) {
       const {odooConfig} = await chrome.storage.local.get('odooConfig');
       if (odooConfig?.enabled) await chrome.tabs.create({url: `${odooConfig.url}/web`});
       await chrome.notifications.clear(id);
@@ -813,6 +872,15 @@ chrome.notifications.onClicked.addListener((id) => {
     const {config} = await chrome.storage.local.get('config');
     if (encodeURIComponent(config?.profile) !== match[1]) return;
     await chrome.tabs.create({url: chrome.runtime.getURL(`src/popup.html?note=${match[2]}`)});
+    await chrome.notifications.clear(id);
+  }).catch(console.error);
+});
+chrome.notifications.onButtonClicked.addListener((id) => {
+  const match = /^odoo-failed:(\d{4}-\d{2}-\d{2}):[0-3]:[0-3]$/.exec(id);
+  if (!match) return;
+  void serial(async () => {
+    // Use the warning's own day: it may still be on screen the next morning.
+    if (match[1] === today()) await chrome.storage.local.set({odooMutedDay: match[1]});
     await chrome.notifications.clear(id);
   }).catch(console.error);
 });

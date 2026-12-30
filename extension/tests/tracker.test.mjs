@@ -155,7 +155,9 @@ globalThis.chrome = {
     async getPermissionLevel() {return 'granted';},
     async create(id, options) {notifications.push({id, ...options});},
     async clear() {},
+    async getAll() {return {};},
     onClicked: {addListener(fn) {events.notificationClick = fn;}},
+    onButtonClicked: {addListener(fn) {events.notificationButton = fn;}},
   },
   tabs: {async create(options) {openedTabs.push(options);}},
   runtime: {id: 'test-extension', getURL: (path) => `chrome-extension://test-extension/${path}`, onMessage: {addListener(fn) {events.message = fn;}},
@@ -656,10 +658,10 @@ test('Odoo polling persists unknown errors, deduplicates reminders by employee a
     globalThis.fetch = async () => {throw new Error('Offline');};
     assert.equal((await refreshOdoo(now, true)).data.state, 'unknown');
     assert.equal(local.odooData.hoursToday, undefined);
-    assert.equal(notifications.length, 2);
+    assert.equal(notifications.length, 3);
     globalThis.fetch = async () => ({ok: true, json: async () => ({error: {code: 100}})});
     assert.equal((await refreshOdoo(now, true)).data.error, 'login_required');
-    assert.equal(notifications.length, 2);
+    assert.equal(notifications.length, 3);
     chrome.permissions.contains = async () => false;
     assert.equal((await refreshOdoo(now, true)).data.error, 'permission_required');
     await assert.rejects(handleMessage({type: 'odoo.connect', config: {url: ODOO_URL}}));
@@ -727,6 +729,209 @@ test('Odoo repeats every ten minutes within the window and stops after completio
     await refreshOdoo(at('12:25'), true);
     assert.equal(notifications.length, 7);
   } finally {globalThis.fetch = originalFetch;}
+});
+
+test('unreachable Odoo warns at every check until attendance is confirmed, including automation without reminders', async () => {
+  const originalFetch = globalThis.fetch, originalClear = chrome.notifications.clear;
+  const at = (time) => new Date(`2026-10-08T${time}:00+07:00`);
+  const cleared = [];
+  let result = null, writes = 0;
+  chrome.notifications.clear = async (id) => {cleared.push(id);};
+  globalThis.fetch = async (url) => {
+    if (!result) throw new Error('Offline');
+    if (url.endsWith('/systray_check_in_out')) writes++;
+    return {ok: true, json: async () => ({result})};
+  };
+  try {
+    local.odooConfig = validateOdooConfig({url: ODOO_URL, reminders: true});
+    await refreshOdoo(at('08:30'));
+    assert.equal(notifications.length, 0);
+    for (const time of ['08:30', '08:31', '08:40', '08:50', '09:00', '09:01']) await refreshOdoo(at(time), true);
+    assert.deepEqual(notifications.map(n => n.id), [0, 1, 2, 3].map(tick => `odoo-failed:2026-10-08:0:${tick}`));
+    assert.ok(notifications.every(n => n.requireInteraction));
+    assert.match(notifications[0].title, /check-in · 08:30/);
+    assert.match(notifications[0].message, /Không đọc được trạng thái Odoo/);
+    assert.ok(cleared.includes('odoo-failed:2026-10-08:0:2'));
+    events.notificationClick('odoo-failed:2026-10-08:0:3');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(openedTabs.at(-1).url, `${ODOO_URL}/web`);
+
+    // Once checkout is confirmed, losing the network must not warn about it again.
+    await refreshOdoo(at('12:00'), true);
+    assert.equal(notifications.length, 5);
+    assert.match(notifications.at(-1).title, /check-out · 12:00/);
+    assert.equal(odooReminderAlarm.when, at('12:10').getTime());
+    cleared.length = 0;
+    result = {id: 7, attendance_state: 'checked_out', last_check_in: '2026-10-08 01:00:00', last_check_out: '2026-10-08 05:05:00'};
+    await refreshOdoo(at('12:10'), true);
+    assert.ok(cleared.includes('odoo-failed:2026-10-08:1:0'));
+    result = null;
+    await refreshOdoo(at('12:20'), true);
+    assert.equal(notifications.length, 5);
+    assert.equal(odooReminderAlarm.when, at('13:30').getTime());
+
+    // Automation with reminders disabled still warns, then checks in once reconnected.
+    notifications = [];
+    local.language = 'en';
+    local.odooNotified = undefined;
+    local.odooAutomationUnlocked = true;
+    local.odooConfig = {...validateOdooConfig({url: ODOO_URL, autoAttendance: true}), autoEmployeeId: 7, autoJitterSeed: 42};
+    const start = attendanceDeadlines(local.odooConfig, '2026-10-08')[0];
+    await refreshOdoo(new Date(start), true);
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0].message, /Unable to read Odoo attendance/);
+    assert.equal(odooReminderAlarm.when, start + 10 * 60000);
+    result = {id: 7, attendance_state: 'checked_out', last_check_in: false};
+    await refreshOdoo(new Date(start + 10 * 60000), true);
+    assert.equal(writes, 1);
+  } finally {globalThis.fetch = originalFetch; chrome.notifications.clear = originalClear;}
+});
+
+test('automatic attendance failures warn with their cause and replace the generic reminder', async () => {
+  const originalFetch = globalThis.fetch, originalClear = chrome.notifications.clear;
+  const cleared = [];
+  let result, writes = 0;
+  chrome.notifications.clear = async (id) => {cleared.push(id);};
+  globalThis.fetch = async (url) => {
+    if (url.endsWith('/systray_check_in_out')) {writes++; throw new Error('Response lost');}
+    return {ok: true, json: async () => ({result})};
+  };
+  try {
+    for (const reminders of [false, true]) {
+      notifications = []; cleared.length = 0; writes = 0;
+      local = {odooAutomationUnlocked: true,
+        odooConfig: {...validateOdooConfig({url: ODOO_URL, reminders, autoAttendance: true}), autoEmployeeId: 7, autoJitterSeed: 42}};
+      const deadlines = attendanceDeadlines(local.odooConfig, '2026-10-08');
+      const check = (slot, minutes = 0, scheduled = true) => refreshOdoo(new Date(deadlines[slot] + minutes * 60000), scheduled);
+
+      // Another account that already checked in must not hide the bound account's missing check-in.
+      result = {id: 8, attendance_state: 'checked_in', last_check_in: '2026-10-08 01:00:00'};
+      await check(0);
+      assert.equal(odooReminderAlarm.when, deadlines[0] + 10 * 60000);
+      await check(0, 10);
+      assert.deepEqual(notifications.map(n => n.id), ['odoo-failed:2026-10-08:0:0', 'odoo-failed:2026-10-08:0:1']);
+      assert.match(notifications[0].message, /Tài khoản chấm công đã đổi/);
+
+      // The toggle is sent once, but its failure is reported at each check.
+      result = {id: 7, attendance_state: 'checked_out', last_check_in: false};
+      await check(0, 20);
+      await check(0, 30);
+      assert.equal(writes, 1);
+      assert.equal(notifications.length, 4);
+      assert.match(notifications[3].message, /Không xác nhận được chấm công tự động/);
+      cleared.length = 0;
+      await check(0, 30, false);
+      assert.deepEqual(cleared, []);
+      result = {id: 7, attendance_state: 'checked_in', last_check_in: '2026-10-08 01:00:00'};
+      await check(0, 30, false);
+      assert.ok(cleared.includes('odoo-failed:2026-10-08:0:3'));
+
+      // The morning shift was never closed.
+      await check(2);
+      assert.equal(notifications.length, 5);
+      assert.match(notifications[4].message, /Ca trước chưa check-out/);
+      assert.equal(writes, 1);
+    }
+  } finally {globalThis.fetch = originalFetch; chrome.notifications.clear = originalClear;}
+});
+
+test('full-day leave pauses attendance checks and automation; partial or deleted leave does not', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {calls++; throw new Error('Offline');};
+  try {
+    local = {odooAutomationUnlocked: true, config: {profile: 'me'},
+      profiles: {me: {leaves: [{id: 'x', day: '2026-10-08', hours: 8, reason: 'Leave'}], caches: {}}},
+      odooConfig: {...validateOdooConfig({url: ODOO_URL, reminders: true, autoAttendance: true}), autoEmployeeId: 7, autoJitterSeed: 42}};
+    const start = attendanceDeadlines(local.odooConfig, '2026-10-08')[0];
+    await refreshOdoo(new Date(start), true);
+    assert.equal(calls, 0);
+    assert.equal(notifications.length, 0);
+    assert.equal(odooReminderAlarm.when, start + 10 * 60000);
+    local.profiles.me.leaves[0].hours = 4;
+    await refreshOdoo(new Date(start + 10 * 60000), true);
+    assert.equal(notifications.length, 1);
+    local.profiles.me.leaves = [];
+    await refreshOdoo(new Date(start + 20 * 60000), true);
+    assert.equal(notifications.length, 2);
+  } finally {globalThis.fetch = originalFetch;}
+});
+
+test('muting silences only unreachable Odoo for that day and keeps automation running', async () => {
+  const originalFetch = globalThis.fetch, originalDate = globalThis.Date;
+  let clock, mode = 'offline', writes = 0;
+  globalThis.Date = class extends originalDate {
+    constructor(...args) {super(...(args.length ? args : [clock]));}
+    static now() {return clock;}
+  };
+  globalThis.fetch = async (url) => {
+    if (mode === 'offline') throw new Error('Offline');
+    if (mode === 'expired') return {ok: true, json: async () => ({error: {code: 100}})};
+    if (url.endsWith('/systray_check_in_out')) {writes++; mode = 'offline'; throw new Error('Response lost');}
+    return {ok: true, json: async () => ({result: {id: 7, attendance_state: 'checked_out', last_check_in: false}})};
+  };
+  const drain = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    local = {odooAutomationUnlocked: true,
+      odooConfig: {...validateOdooConfig({url: ODOO_URL, reminders: true, autoAttendance: true}), autoEmployeeId: 7, autoJitterSeed: 42}};
+    const check = async (day, slot, minutes = 0) => {
+      clock = attendanceDeadlines(local.odooConfig, day)[slot] + minutes * 60000;
+      await refreshOdoo(new Date(), true);
+    };
+    await check('2026-10-08', 0);
+    assert.equal(notifications[0].buttons.length, 1);
+    events.notificationButton('odoo-failed:2026-10-07:0:0', 0);
+    await drain();
+    assert.equal(local.odooMutedDay, undefined);
+    events.notificationButton(notifications[0].id, 0);
+    await drain();
+    assert.equal(local.odooMutedDay, '2026-10-08');
+    await check('2026-10-08', 0, 10);
+    assert.equal(notifications.length, 1);
+
+    mode = 'expired';
+    await check('2026-10-08', 0, 20);
+    assert.equal(notifications.length, 2);
+    assert.equal(notifications[1].buttons, undefined);
+
+    // Back at the office: automation runs, and an attempt with a lost response still warns.
+    mode = 'online';
+    await check('2026-10-08', 2);
+    assert.equal(writes, 1);
+    assert.equal(notifications.length, 3);
+    assert.equal(notifications[2].buttons, undefined);
+
+    mode = 'offline';
+    await check('2026-10-09', 0);
+    assert.equal(notifications.length, 4);
+  } finally {globalThis.fetch = originalFetch; globalThis.Date = originalDate;}
+});
+
+test('disconnecting, saving, locking or restoring Odoo settings removes its warnings only', async () => {
+  const originalFetch = globalThis.fetch, {clear, getAll} = chrome.notifications;
+  let active;
+  chrome.notifications.getAll = async () => ({...active});
+  chrome.notifications.clear = async (id) => {delete active[id];};
+  globalThis.fetch = async () => {throw new Error('Offline');};
+  const odooConfig = validateOdooConfig({url: ODOO_URL});
+  const leftovers = async (message, reminders = false) => {
+    active = {'odoo-failed:2026-10-07:3:3': true, 'odoo-attendance:0:1': true, 'daily-note:me:2026-10-08': true};
+    local = {odooConfig: {...odooConfig, reminders}, config: {...config, username: 'me', profile: 'me'}, profiles: {me: {leaves: [], caches: {}}}};
+    local.odooMutedDay = '2026-10-08';
+    await handleMessage(message);
+    return Object.keys(active);
+  };
+  try {
+    const note = ['daily-note:me:2026-10-08'];
+    assert.deepEqual(await leftovers({type: 'odoo.disconnect'}), note);
+    assert.deepEqual(await leftovers({type: 'odoo.connect', config: {url: ODOO_URL}}), note);
+    assert.deepEqual(await leftovers({type: 'odoo.lock'}), note);
+    assert.equal((await leftovers({type: 'odoo.lock'}, true)).length, 3);
+    assert.deepEqual(await leftovers({type: 'restore', backup: {version: 2, profile: 'me', leaves: [], settings: {...config, odooConfig: null}}}), note);
+    assert.equal(local.odooMutedDay, undefined);
+    assert.deepEqual(await leftovers({type: 'restore', backup: {version: 2, profile: 'me', leaves: [], settings: {...config, odooConfig: {url: 'https://other.example.com'}}}}), note);
+    assert.equal(local.odooMutedDay, undefined);
+  } finally {globalThis.fetch = originalFetch; Object.assign(chrome.notifications, {clear, getAll});}
 });
 
 test('automatic Odoo attendance is opt-in, binds the employee and performs each scheduled action once', async () => {

@@ -1299,7 +1299,7 @@ function renderOdoo(odooSnapshot) {
 
   if (timeEl) {
     if (hasError) {
-      timeEl.textContent = data.error === 'unavailable' ? 'Phiên đăng nhập Odoo hết hạn' : data.error;
+      timeEl.textContent = data.error === 'unavailable' ? 'Không đọc được Odoo. Kiểm tra mạng và phiên đăng nhập.' : data.error;
     } else if (isCheckedIn && data?.lastCheckIn) {
       timeEl.textContent = `Check-in lúc: ${timeLabel(data.lastCheckIn)}${data?.checkedAt ? ` · Cập nhật: ${timeLabel(data.checkedAt)}` : ''}`;
     } else if (isCheckedOut && data?.lastCheckOut) {

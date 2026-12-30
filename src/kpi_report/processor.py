@@ -127,6 +127,7 @@ def create_project_dataframes(
     url_map: Dict[str, str],
     client: GraphQLClient,
     gitlab_url: str,
+    report_month: str | None = None,
 ) -> Tuple[List[pd.DataFrame], ReportStats]:
     """Create output DataFrames for each project with GitLab enrichment.
 
@@ -171,6 +172,7 @@ def create_project_dataframes(
         )
 
         task_types = []
+        reopen_counts = []
         for _, row in tqdm(
             group.iterrows(), total=len(group),
             desc=f"{project_name(project)} tasks", leave=False,
@@ -197,6 +199,11 @@ def create_project_dataframes(
             closed_dates.append(final_closed)
             estimates.append(gitlab_estimate)
             task_types.append(task_type)
+            path = url_map.get(project)
+            reopen_counts.append(
+                client.count_reopens(path, str(row['Task']), report_month)
+                if report_month and path and row['Type'] == 'TASK' else 0
+            )
 
             # Accumulate stats directly (avoids re-deriving from output DataFrames)
             total_tasks += 1
@@ -213,7 +220,7 @@ def create_project_dataframes(
             'Closed date': closed_dates,
             'Estimate': estimates,
             'Spent': spent_times,
-            'Reopen count': 0,
+            'Reopen count': reopen_counts,
             'Task Type': task_types,
             'Progress': DEFAULT_PROGRESS,
         })

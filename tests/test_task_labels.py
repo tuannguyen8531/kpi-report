@@ -67,8 +67,12 @@ class TaskLabelTest(unittest.TestCase):
         pages = [response(["backend"], True, "next"), response(["UNPLANNED"])]
         with patch.object(client, "execute_query", side_effect=pages) as query, patch.object(
             client, "get_merge_request", return_value={"estimate": "1.00", "task_type": "Phát sinh"}
-        ):
-            frames, stats = create_project_dataframes(rows, {"App": "group/app"}, client, "https://gitlab.example.com")
+        ), patch.object(client, "count_reopens", return_value=2) as history:
+            frames, stats = create_project_dataframes(
+                rows, {"App": "group/app"}, client, "https://gitlab.example.com", report_month="2026-10"
+            )
+        history.assert_called_once_with("group/app", "1", "2026-10")
+        self.assertEqual(frames[1]["Reopen count"].tolist(), [2, 0])
         self.assertEqual(query.call_count, 2)
         self.assertEqual(query.call_args.args[1]["labelsAfter"], "next")
         self.assertIn("... on WorkItemWidgetLabels", query.call_args.args[0])

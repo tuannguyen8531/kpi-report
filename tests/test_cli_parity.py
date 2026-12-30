@@ -45,7 +45,11 @@ class CLIParityTest(unittest.TestCase):
         client = Mock()
         client.get_work_item.return_value = {'estimate': '2.00', 'task_type': 'Phát sinh'}
         client.get_merge_request.return_value = {'estimate': '1.00'}
-        frames, stats = create_project_dataframes(process_project_data(raw), url_map, client, 'https://gitlab.example.com')
+        client.count_reopens.return_value = 2
+        frames, stats = create_project_dataframes(
+            process_project_data(raw), url_map, client, 'https://gitlab.example.com', report_month='2026-10'
+        )
+        client.count_reopens.assert_called_once_with('team-a/app', '12', '2026-10')
         self.assertEqual(stats.total_tasks, 3)
         self.assertEqual(stats.total_spent, 6.5)
         self.assertEqual(client.get_work_item.call_count, 1)
@@ -63,7 +67,7 @@ const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 const grouped = processProjectData(input.logs);
 const enrichment = new Map(grouped.filter(r => r.Type !== 'MANUAL').map(r => [
   `${r.Project}:::${r.Task}:::${r.Type}`, r.Type === 'TASK'
-    ? {estimate: '2.00', task_type: 'Phát sinh'} : {estimate: '1.00'},
+    ? {estimate: '2.00', reopen_count: 2, task_type: 'Phát sinh'} : {estimate: '1.00'},
 ]));
 const {projectBlocks} = buildProjectData(grouped, enrichment, {url: 'https://gitlab.example.com', projects: input.projects});
 const result = await generateExcelWorkbook(fs.readFileSync('extension/assets/templates/work_report.xlsx'), {
@@ -78,6 +82,7 @@ fs.writeFileSync(input.output, Buffer.from(result));
             python_book = load_workbook(cli.with_suffix('.xlsx'))
             js_book = load_workbook(extension)
             try:
+                self.assertEqual(python_book['Báo cáo công việc']['H6'].value, 2)
                 for sheet in python_book:
                     other = js_book[sheet.title]
                     for row in sheet:

@@ -89,7 +89,7 @@ def main() -> None:
     grouped_projects = process_project_data(df)
 
     output_dfs, stats = create_project_dataframes(
-        grouped_projects, url_map, client, gitlab_url
+        grouped_projects, url_map, client, gitlab_url, report_month=f"{year:04d}-{month:02d}"
     )
     off_df = create_off_dataframe(process_off_data(df))
 

@@ -2,6 +2,7 @@
 
 import requests
 from datetime import datetime
+from urllib.parse import quote
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -50,6 +51,7 @@ class GraphQLClient:
 
     def __init__(self, url: str, token: str):
         self.url = f"{url}/api/graphql"
+        self.rest_url = f"{url}/api/v4"
         self.session = self._create_session(token)
 
     @staticmethod
@@ -84,6 +86,42 @@ class GraphQLClient:
         if "errors" in result:
             raise RuntimeError(f"GraphQL errors: {result['errors']}")
         return result
+
+    def count_reopens(self, full_path: str, iid: str, report_month: str) -> int:
+        """Count reopen events in the local report month, excluding initial creation."""
+        url = (f"{self.rest_url}/projects/{quote(full_path, safe='')}"
+               f"/issues/{quote(iid, safe='')}/resource_state_events")
+        seen = set()
+        count = 0
+        page = 1
+        try:
+            while True:
+                response = self.session.get(
+                    url, params={"per_page": 100, "page": page},
+                    timeout=REQUEST_TIMEOUT, allow_redirects=False,
+                )
+                if response.status_code != 200:
+                    return 0
+                events = response.json()
+                if not isinstance(events, list):
+                    return 0
+                previous_size = len(seen)
+                for event in events:
+                    if event["id"] in seen:
+                        continue
+                    seen.add(event["id"])
+                    if event["state"] in ("opened", "reopened"):
+                        opened = datetime.fromisoformat(event["created_at"]).astimezone()
+                        if opened.strftime("%Y-%m") == report_month:
+                            count += 1
+                next_page = response.headers.get("X-Next-Page")
+                if next_page == "" or (next_page is None and len(events) < 100):
+                    return count
+                page += 1
+                if len(seen) == previous_size or (next_page is not None and int(next_page) != page):
+                    return 0
+        except (requests.RequestException, ValueError, KeyError, TypeError, OverflowError):
+            return 0
 
     def get_work_item(self, full_path: str, iid: str) -> dict:
         """Get work item details by project full path and item IID.

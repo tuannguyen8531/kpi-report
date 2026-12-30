@@ -56,6 +56,8 @@ Reports are written to `output/YYYY/MM/`:
 - `report_MM_YYYY.csv`: task data with GitLab dates and estimates.
 - `report_MM_YYYY.xlsx`: work report and KPI scoring sheet (**Chấm điểm KPI**). Scores recalculate when opened in Excel; self-assessment fields are left for you to fill in.
 
+`Reopen count` counts GitLab Task reopen events in the report month using the system time zone. Initial creation is excluded. Missing history, merge requests and manual entries use `0`.
+
 To change the Excel filename, pass `--excel-pattern "Report - KPI (MM-YYYY)"` or set `EXCEL_PATTERN` in `.env`.
 
 Tasks labeled `UNPLANNED` are reported as `Phát sinh`; all other work is `Kế hoạch`. Leave appears only in the scoring sheet's explanation.

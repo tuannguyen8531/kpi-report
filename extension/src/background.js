@@ -801,7 +801,7 @@ export async function handleMessage(message) {
           .filter((log) => log.type !== 'MANUAL' && log.projectPath && !configuredPaths.has(log.projectPath))
           .map((log) => [log.projectPath, {project: log.project, url: log.projectPath}])
       ).values()].sort((a, b) => a.url.localeCompare(b.url));
-      const reportConfig = {...config, projects: [...(config.projects || []), ...discoveredProjects]};
+      const reportConfig = {...config, reportMonth: day.slice(0, 7), projects: [...(config.projects || []), ...discoveredProjects]};
       const enrichmentMap = await enrichTasks(request, reportConfig, token, groupedTasks);
       const { projectBlocks, stats } = buildProjectData(groupedTasks, enrichmentMap, reportConfig);
 

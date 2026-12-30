@@ -50,6 +50,8 @@ Good to know:
 - Tasks labeled `UNPLANNED` are reported as `Phát sinh`; all other work is `Kế hoạch`.
 - Exports require a successful sync. To use the CSV with the CLI, place it in the repository's `input/` directory.
 
+`Reopen count` counts GitLab Task reopen events in the report month using the system time zone. Initial creation is excluded. Missing history, merge requests and manual entries use `0`.
+
 ## Reminders
 
 Reminders use the system timezone. The browser must be running and notifications must be allowed.

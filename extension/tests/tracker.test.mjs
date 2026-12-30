@@ -165,6 +165,10 @@ globalThis.chrome = {
   },
 };
 globalThis.fetch = async (url, options) => {
+  if (url.includes('/resource_state_events?')) {
+    fetches.push({url});
+    return {ok: true, headers: new Headers(), json: async () => []};
+  }
   const payload = JSON.parse(options.body); fetches.push(payload);
   if (payload.query.includes('currentUser')) return {ok: true, async json() {return {data: {currentUser: {username: 'me'}}};}};
   if (payload.query.includes('workItem(iid:')) {
@@ -1834,7 +1838,7 @@ test('connecting without a project file exports discovered projects with correct
   assert.equal(report.projectBlocks[1].tasks[0].Estimate, '2.00');
   assert.equal(report.projectBlocks[0].tasks[0]['Task Type'], 'Kế hoạch');
   assert.equal(report.projectBlocks[0].tasks[0].Progress, 'Đúng hạn');
-  assert.deepEqual(fetches.filter((request) => request.variables.fullPath).map((request) => request.variables.fullPath).sort(), ['team-a/app', 'team-b/app']);
+  assert.deepEqual(fetches.filter((request) => request.variables?.fullPath).map((request) => request.variables.fullPath).sort(), ['team-a/app', 'team-b/app']);
   const template = fs.readFileSync(new URL('../assets/templates/work_report.xlsx', import.meta.url));
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(await generateExcelWorkbook(template, report, ExcelJS));
@@ -2208,7 +2212,7 @@ test('manual work persists locally, groups equal names in monthly Excel and coun
   assert.equal(report.stats.totalTasks, 3);
   assert.equal(report.stats.totalSpent, 7.5);
   assert.deepEqual(report.offEntries, []);
-  assert.ok(fetches.filter(request => request.query.includes('workItem(iid:')).every(request => request.variables.fullPath === 'group/a'));
+  assert.ok(fetches.filter(request => request.query?.includes('workItem(iid:')).every(request => request.variables.fullPath === 'group/a'));
 
   const template = fs.readFileSync(new URL('../assets/templates/work_report.xlsx', import.meta.url));
   const bytes = await generateExcelWorkbook(template, report, ExcelJS);
@@ -2337,12 +2341,12 @@ test('summary and Excel reuse fresh report data, invalidate edits, and refresh o
   replyPages.push(page([entry]));
   count = fetches.length;
   await handleMessage({type: 'export_excel_data', day, force: true});
-  assert.equal(fetches.length, count + 2, 'explicit reload fetches timelogs and task metadata');
+  assert.equal(fetches.length, count + 3, 'explicit reload fetches timelogs, task metadata and history');
   session.reportDataCache.createdAt -= SYNC_MINUTES * 60000;
   replyPages.push(page([entry]));
   count = fetches.length;
   await handleMessage({type: 'export_excel_data', day});
-  assert.equal(fetches.length, count + 2, 'expired report refreshes GitLab data');
+  assert.equal(fetches.length, count + 3, 'expired report refreshes GitLab data');
 
   replyPages.push(page([log('updated', entry.spentAt, 7200)]));
   await handleMessage({type: 'snapshot', day, force: true});
@@ -2706,4 +2710,38 @@ test('open day breakdown refreshes totals without replacing the note draft', () 
   refresh(8);
   assert.equal($('breakdown-total-val').textContent, '8');
   assert.equal($('day-note').value, 'draft');
+});
+
+test('Excel counts unique local-month Task reopens across pages and discards partial history on error', async () => {
+  await connect();
+  const original = globalThis.fetch;
+  const pages = [];
+  const event = (id, created_at, state = 'opened') => ({id, created_at, state});
+  const first = event(1, '2026-09-30T17:00:00Z');
+  let offline = false;
+  globalThis.fetch = async (url, options) => {
+    if (!url.includes('/resource_state_events?')) return original(url, options);
+    pages.push(url);
+    if (url.endsWith('page=1')) return {
+      ok: true, headers: new Headers({'X-Next-Page': '2'}),
+      json: async () => [first, event(2, '2026-10-02T00:00:00Z', 'closed'), event(3, '2026-09-30T16:59:59Z')],
+    };
+    if (offline) return {ok: false, status: 403};
+    return {ok: true, headers: new Headers(), json: async () =>
+      [first, event(4, '2026-10-31T16:59:59Z', 'reopened'), event(5, '2026-10-31T17:00:00Z')]};
+  };
+  const report = async () => {
+    replyPages.push(page([log('a', '2026-10-01T01:00:00Z'), log('b', '2026-10-02T01:00:00Z')]));
+    return (await handleMessage({type: 'export_excel_data', day, force: true})).projectBlocks[0].tasks[0];
+  };
+  try {
+    assert.equal((await report())['Reopen count'], 2);
+    assert.deepEqual(pages, [1, 2].map(n =>
+      `${config.url}/api/v4/projects/group%2Fa/issues/12/resource_state_events?per_page=100&page=${n}`));
+    offline = true;
+    const fallback = await report();
+    assert.equal(fallback['Reopen count'], 0);
+    assert.equal(fallback.Estimate, '4.50');
+    assert.equal(session.reportDataCache, undefined);
+  } finally {globalThis.fetch = original;}
 });

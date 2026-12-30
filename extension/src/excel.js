@@ -1,4 +1,4 @@
-import {MANUAL_PROJECT, projectName} from './core.js';
+import {MANUAL_PROJECT, projectName, today} from './core.js';
 
 // Pure JavaScript implementation of KPI Excel report generation.
 // Equivalent to Python's kpi_report (processor.py, gitlab.py, report.py).
@@ -209,6 +209,36 @@ export function parseMergeRequestResponse(data) {
   return info;
 }
 
+// GitLab excludes initial creation from resource state events.
+async function countReopens(config, token, projectPath, iid) {
+  const url = `${config.url}/api/v4/projects/${encodeURIComponent(projectPath)}/issues/${encodeURIComponent(iid)}/resource_state_events`;
+  const seen = new Set();
+  let count = 0;
+  for (let page = 1; ; page++) {
+    const response = await fetch(`${url}?per_page=100&page=${page}`, {
+      credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(25000),
+      headers: {Authorization: `Bearer ${token}`},
+    });
+    if (!response.ok) throw new Error(`GitLab HTTP ${response.status}`);
+    const events = await response.json();
+    if (!Array.isArray(events)) throw new Error('Invalid GitLab state events');
+    const previousSize = seen.size;
+    for (const event of events) {
+      if (event.id == null || !event.state) throw new Error('Invalid GitLab state event');
+      if (seen.has(event.id)) continue;
+      seen.add(event.id);
+      if (['opened', 'reopened'].includes(event.state) && today(new Date(event.created_at)).slice(0, 7) === config.reportMonth) {
+        count++;
+      }
+    }
+    const next = response.headers.get('X-Next-Page');
+    if (next === '' || (next === null && events.length < 100)) return count;
+    if (seen.size === previousSize || (next !== null && Number(next) !== page + 1)) {
+      throw new Error('Invalid GitLab state event page');
+    }
+  }
+}
+
 /**
  * Enrich tasks with GitLab dates and estimates.
  * Handles concurrency and errors gracefully.
@@ -259,6 +289,15 @@ export async function enrichTasks(requestFn, config, token, tasks, onProgress = 
             if (!labelsAfter || seen.has(labelsAfter)) throw new Error('GitLab returned an invalid label pagination cursor.');
             seen.add(labelsAfter);
           } while (labelsAfter);
+          if (config.reportMonth) {
+            try {
+              info.reopen_count = await countReopens(config, token, projectPath, item.Task);
+            } catch {
+              // Keep other metadata and retry missing history on the next export.
+              enrichmentMap.failed = true;
+              info.reopen_count = 0;
+            }
+          }
           enrichmentMap.set(key, info);
         } else if (item.Type === 'MR') {
           const data = await requestFn(config, token, QUERY_MERGE_REQUEST, {
@@ -368,7 +407,7 @@ export function buildProjectData(groupedProjects, enrichmentMap, config) {
         'Closed date': finalClosed,
         Estimate: finalEstimate,
         Spent: spentNum,
-        'Reopen count': 0,
+        'Reopen count': enriched.reopen_count ?? 0,
         'Task Type': row.Type === 'TASK' ? enriched.task_type || DEFAULT_TASK_TYPE : DEFAULT_TASK_TYPE,
         Progress: DEFAULT_PROGRESS,
         State: row.State || null,
